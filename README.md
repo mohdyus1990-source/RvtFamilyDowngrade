@@ -9,7 +9,7 @@ a version-neutral package, and rebuilds the family from scratch in the older Rev
 | Export from | Revit 2025, 2026, 2027 |
 | Rebuild in | Revit 2023, 2024 |
 | Runs on | [pyRevit](https://github.com/pyrevitlabs/pyRevit) 5 or later (CPython 3 engine) |
-| Version | 0.1.0 |
+| Version | 0.1.1 |
 
 ## How it works
 
@@ -50,19 +50,29 @@ These are written to `RFD_report.txt` for every family:
   EQ constraints are not rebuilt yet.
 - Annotation families (tags, symbols) and hosted families (wall/ceiling/face based) are not tested yet.
 
-## Install
+## Install (one step)
 
-**From GitHub (pyRevit CLI):**
+You need [pyRevit](https://github.com/pyrevitlabs/pyRevit/releases) installed. Then either:
 
-```
-pyrevit extend ui RvtFamilyDowngrade https://github.com/mohdyus1990-source/RvtFamilyDowngrade.git
-```
+- **Double-click** `Install-RvtFamilyDowngrade.bat` (download it from the [latest release](https://github.com/mohdyus1990-source/RvtFamilyDowngrade/releases/latest)), or
+- **Paste into PowerShell:**
 
-**Manually:** download the repository, put it in a folder named `RvtFamilyDowngrade.extension`, add that folder's
-parent under *pyRevit › Settings › Custom Extension Directories*, then *Reload*.
+  ```powershell
+  irm https://raw.githubusercontent.com/mohdyus1990-source/RvtFamilyDowngrade/main/install.ps1 | iex
+  ```
 
-A **RvtFamilyDowngrade** tab appears. In Revit 2025-2027 it shows *Export Family*; in Revit 2023-2024 it shows
-*Rebuild Family*.
+Then in Revit click **pyRevit › Reload**. A **RvtFamilyDowngrade** tab appears: *Export Family* in Revit 2025-2027,
+*Rebuild Family* in Revit 2023-2024. Run the same step again any time to update.
+
+The installer puts the add-in in `%APPDATA%\pyRevit\Extensions\RvtFamilyDowngrade.extension`. To uninstall, delete that folder.
+
+<details><summary>Other ways to install</summary>
+
+- pyRevit CLI: `pyrevit extend ui RvtFamilyDowngrade https://github.com/mohdyus1990-source/RvtFamilyDowngrade.git`
+- Manual: download the repository as a zip, rename the unzipped folder to `RvtFamilyDowngrade.extension`, add its parent
+  folder under *pyRevit › Settings › Custom Extension Directories*, then *Reload*.
+
+</details>
 
 ## Check before you use it
 

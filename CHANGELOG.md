@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1 - 2026-12-18
+
+- One-step install: `install.ps1` (PowerShell one-liner) and `Install-RvtFamilyDowngrade.bat` (double-click).
+  Installs or updates the add-in in `%APPDATA%\pyRevit\Extensions`.
+
 ## 0.1.0 - 2026-12-18
 
 First release.
