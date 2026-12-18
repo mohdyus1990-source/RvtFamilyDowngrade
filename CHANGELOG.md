@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- README: roadmap for the next versions (flex test, connector check, PASS/WARN/FAIL verdict).
+
 ## 0.1.1 - 2026-12-18
 
 - One-step install: `install.ps1` (PowerShell one-liner) and `Install-RvtFamilyDowngrade.bat` (double-click).

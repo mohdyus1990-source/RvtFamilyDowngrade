@@ -9,7 +9,7 @@ a version-neutral package, and rebuilds the family from scratch in the older Rev
 | Export from | Revit 2025, 2026, 2027 |
 | Rebuild in | Revit 2023, 2024 |
 | Runs on | [pyRevit](https://github.com/pyrevitlabs/pyRevit) 5 or later (CPython 3 engine) |
-| Version | 0.1.1 |
+| Version | 0.1.1 (early release) |
 
 ## How it works
 
@@ -78,6 +78,21 @@ The installer puts the add-in in `%APPDATA%\pyRevit\Extensions\RvtFamilyDowngrad
 
 The rebuilt family is a new family drawn to match the original. Open it, flex the key parameters and compare it
 with the original before you use it on a project. The report lists everything that was simplified or skipped.
+
+## Roadmap
+
+This is an early release. Geometry and nested families come across, but the rebuild report can still list
+gaps, such as a parameter-to-connector link that could not be restored, skipped sketch dimensions, or an array
+rebuilt as fixed geometry. A family can look right in 3D and still behave differently when you change a type
+or connect it to a system. The next versions aim to catch that for you:
+
+- [ ] **Flex test:** at export, record each type's size, volume and key parameter values. After the rebuild,
+      cycle every type and compare.
+- [ ] **Connector check:** compare connector size, flow direction and system type with the original.
+- [ ] **Clear verdict:** a PASS / WARN / FAIL line per family at the top of the report.
+- [ ] **Fewer skipped sketch dimensions** and parametric arrays rebuilt as arrays.
+
+Tell us what you check first on a rebuilt family: open an issue. That decides what gets built first.
 
 ## Licence
 
