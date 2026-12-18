@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*_RFD/
+*_RFD.zip
+*_RFD_unzipped/
+*_R2023/
+*_R2024/
+*.rfa
+*.rvt
+*.0001.*

@@ -1,0 +1,8 @@
+title: Rebuild Family
+tooltip: >-
+  Step 2 (Revit 2023-2024). Pick the package .zip (or folder, or a folder of packages).
+  Rebuilds the master family with all nested families inside it, saves the master plus a
+  copy of each nested family, and writes RFD_report.txt.
+author: Mohd Yusuf
+min_revit_version: 2023
+max_revit_version: 2024

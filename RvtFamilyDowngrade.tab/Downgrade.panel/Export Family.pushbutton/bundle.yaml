@@ -1,0 +1,7 @@
+title: Export Family
+tooltip: >-
+  Step 1 (Revit 2025-2027). Exports the open family, picked .rfa files, or a whole folder of
+  .rfa files - with every nested family - to a package folder plus one .zip to share.
+  Source families are never saved or changed.
+author: Mohd Yusuf
+min_revit_version: 2025

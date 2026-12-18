@@ -1,0 +1,797 @@
+# RvtFamilyDowngrade - rebuild one family in the OLDER Revit (2023-2024) from its exported JSON.
+import os, math, tempfile, uuid
+import Autodesk.Revit.DB as DB
+from Autodesk.Revit.DB import *
+from Autodesk.Revit.DB.Plumbing import PipeSystemType
+from Autodesk.Revit.DB.Mechanical import DuctSystemType
+from Autodesk.Revit.DB.Electrical import ElectricalSystemType
+from Autodesk.Revit.DB.Structure import StructuralType
+from .common import eid, X, mk_curve, curve_arr, curve_arr_arr
+
+SKIP_INST = ('Offset from Host', 'Elevation from Level', 'Offset', 'Elevation', 'Host', 'Level')
+
+
+def _base(type_id):
+    return type_id.rsplit('-', 1)[0]
+
+
+def find_spec(type_id):
+    b = _base(type_id)
+    for s in SpecUtils.GetAllSpecs():
+        if _base(s.TypeId) == b:
+            return s
+    for s in [SpecTypeId.Boolean.YesNo, SpecTypeId.Int.Integer, SpecTypeId.String.Text, SpecTypeId.Reference.Material]:
+        if _base(s.TypeId) == b:
+            return s
+    return ForgeTypeId(type_id)
+
+
+def find_group(type_id):
+    b = _base(type_id or '')
+    if not b:
+        return ForgeTypeId('')
+    for g in ParameterUtils.GetAllBuiltInGroups():
+        if _base(g.TypeId) == b:
+            return g
+    return GroupTypeId.General
+
+
+def find_unit(type_id):
+    b = _base(type_id)
+    for u in UnitUtils.GetAllUnits():
+        if _base(u.TypeId) == b:
+            return u
+    return None
+
+
+class Builder(object):
+    def __init__(self, app, data, template, doc=None, generic_template=False):
+        self.app = app
+        self.D = data
+        self.doc = doc if doc is not None else app.NewFamilyDocument(template)
+        self.fm = self.doc.FamilyManager
+        self.generic_template = generic_template
+        self.rp_map = {}
+        self.rl_map = {}
+        self.form_map = {}
+        self.inst_map = {}
+        self.formulas = []
+        self.report = {'family': data.get('family_name'), 'template': template, 'forms_ok': 0, 'forms_total': len(data['forms']),
+                       'forms_fail': [], 'params_added': 0, 'formulas_fail': [], 'nested_ok': 0,
+                       'nested_total': len(data['nested_instances']), 'connectors_ok': 0,
+                       'connectors_total': len(data['connectors']), 'warnings': [], 'limits': []}
+
+    def warn(self, m):
+        self.report['warnings'].append(m)
+
+    # ---------- views ----------
+    def views(self):
+        out = []
+        for v in FilteredElementCollector(self.doc).OfClass(View):
+            if not v.IsTemplate and v.ViewType in (ViewType.FloorPlan, ViewType.Elevation, ViewType.CeilingPlan, ViewType.Section):
+                out.append(v)
+        return out
+
+    def plan(self):
+        for v in self.views():
+            if v.ViewType == ViewType.FloorPlan:
+                return v
+        return None
+
+    def elev_for_dir(self, direction):
+        for v in self.views():
+            if v.ViewType == ViewType.Elevation and abs(abs(v.ViewDirection.DotProduct(direction)) - 1.0) < 1e-6:
+                return v
+        return None
+
+    # ---------- family setup ----------
+    def setup_family(self):
+        doc = self.doc
+        fam = doc.OwnerFamily
+        try:
+            if fam.FamilyCategory is None or fam.FamilyCategory.BuiltInCategory.ToString() != self.D['category_bic']:
+                fam.FamilyCategory = Category.GetCategory(doc, getattr(BuiltInCategory, self.D['category_bic']))
+        except Exception as ex:
+            self.warn('category %s: %s' % (self.D.get('category'), ex))
+        for k, v in self.D['family_flags'].items():
+            try:
+                p = fam.get_Parameter(getattr(BuiltInParameter, k))
+                if p and not p.IsReadOnly and p.AsInteger() != v:
+                    p.Set(v)
+            except Exception as ex:
+                self.warn('flag %s: %s' % (k, ex))
+        u = find_unit(self.D['length_unit'])
+        if u is not None:
+            try:
+                units = doc.GetUnits()
+                units.SetFormatOptions(SpecTypeId.Length, FormatOptions(u))
+                doc.SetUnits(units)
+            except Exception as ex:
+                self.warn('units: %s' % ex)
+
+    # ---------- parameters & types ----------
+    def _add_shared(self, pd):
+        app = self.app
+        old = app.SharedParametersFilename
+        tmp = os.path.join(tempfile.gettempdir(), 'rfd_shared_params.txt')
+        if not os.path.exists(tmp):
+            open(tmp, 'w').close()
+        app.SharedParametersFilename = tmp
+        try:
+            df = app.OpenSharedParameterFile()
+            grp = df.Groups.get_Item('RFD')
+            if grp is None:
+                grp = df.Groups.Create('RFD')
+            ed = grp.Definitions.get_Item(pd['name'])
+            if ed is None or str(ed.GUID) != pd['guid']:
+                from System import Guid
+                opt = ExternalDefinitionCreationOptions(pd['name'], find_spec(pd['spec']))
+                opt.GUID = Guid(pd['guid'])
+                ed = grp.Definitions.Create(opt)
+            return self.fm.AddParameter(ed, find_group(pd['group']), pd['instance'])
+        finally:
+            try:
+                app.SharedParametersFilename = old or ''
+            except Exception:
+                pass
+
+    def _set_value(self, fp, v):
+        fm = self.fm
+        if v is None or fp.IsDeterminedByFormula:
+            return
+        if isinstance(v, dict):
+            nm = v.get('elem')
+            if not nm:
+                return
+            mid = None
+            for m in FilteredElementCollector(self.doc).OfClass(Material):
+                if m.Name == nm:
+                    mid = m.Id
+            if mid is None and v.get('class') == 'Material':
+                mid = Material.Create(self.doc, nm)
+            if mid is not None:
+                fm.Set(fp, mid)
+            return
+        if fp.StorageType == StorageType.String:
+            if v:
+                fm.Set(fp, v)
+        elif fp.StorageType == StorageType.Integer:
+            fm.Set(fp, int(v))
+        elif fp.StorageType == StorageType.Double:
+            fm.Set(fp, float(v))
+
+    def build_params(self):
+        fm = self.fm
+        fam_name = self.D.get('family_name') or 'Type 1'
+        tnames = []
+        for n in self.D['types']:
+            tnames.append(n if n.strip() else fam_name)
+        if not tnames:
+            tnames = [fam_name]
+        have = {}
+        for t in fm.Types:
+            have[t.Name] = t
+        for n in tnames:
+            if n not in have:
+                have[n] = fm.NewType(n)
+        existing = {}
+        for p in fm.Parameters:
+            existing[p.Definition.Name] = p
+        plist = []
+        for pd in self.D['parameters']:
+            fp = existing.get(pd['name'])
+            if fp is None:
+                if pd['builtin']:
+                    continue
+                try:
+                    if pd['shared'] and pd.get('guid'):
+                        fp = self._add_shared(pd)
+                    else:
+                        fp = fm.AddParameter(pd['name'], find_group(pd['group']), find_spec(pd['spec']), pd['instance'])
+                    self.report['params_added'] += 1
+                except Exception as ex:
+                    self.warn('param %s: %s' % (pd['name'], ex))
+                    continue
+            if pd['formula']:
+                self.formulas.append((fp, pd['formula']))
+            plist.append((fp, pd))
+        for i in range(len(self.D['types'])):
+            src = self.D['types'][i]
+            fm.CurrentType = have[tnames[i]]
+            for fp, pd in plist:
+                if pd['formula']:
+                    continue
+                try:
+                    self._set_value(fp, pd['values'].get(src))
+                except Exception as ex:
+                    self.warn('value %s/%s: %s' % (tnames[i], pd['name'], ex))
+        cur = self.D.get('current_type')
+        if cur is not None and cur in self.D['types']:
+            fm.CurrentType = have[tnames[self.D['types'].index(cur)]]
+        self.type_map = have
+
+    def set_formulas(self):
+        from . import txn
+        for fp, f in self.formulas:
+            def fn(fp=fp, f=f):
+                self.fm.SetFormula(fp, f)
+                return True
+            res, err = txn.run(self.doc, 'RFD formula', fn)
+            if err:
+                self.report['formulas_fail'].append('%s = %s (%s)' % (fp.Definition.Name, f, err))
+
+    def import_size_tables(self, pkg_dir):
+        if not self.D.get('size_tables'):
+            return
+        doc = self.doc
+        try:
+            FamilySizeTableManager.CreateFamilySizeTableManager(doc, doc.OwnerFamily.Id)
+            mgr = FamilySizeTableManager.GetFamilySizeTableManager(doc, doc.OwnerFamily.Id)
+            for st in self.D['size_tables']:
+                # ImportSizeTable names the table after the file, so copy to <table name>.csv first
+                src = os.path.join(pkg_dir, 'size_tables', st['file'])
+                tmpdir = os.path.join(tempfile.gettempdir(), 'rfd_' + uuid.uuid4().hex)
+                os.makedirs(tmpdir)
+                dst = os.path.join(tmpdir, st['name'] + '.csv')
+                with open(src, 'rb') as a, open(dst, 'wb') as b:
+                    b.write(a.read())
+                if not mgr.ImportSizeTable(doc, dst, FamilySizeTableErrorInfo()):
+                    self.warn('size table %s not imported' % st['name'])
+        except Exception as ex:
+            self.warn('size tables: %s' % ex)
+
+    # ---------- reference planes / lines ----------
+    def build_ref_planes(self, create=True):
+        # Two passes: create=False maps template planes only (before forms are sketched, so sketches can't
+        # pick up automatic ties to planes that later move); create=True adds the family's own planes.
+        doc = self.doc
+        have = list(FilteredElementCollector(doc).OfClass(ReferencePlane))
+        if not hasattr(self, 'template_ids'):
+            self.template_ids = set()
+            for rp in have:
+                self.template_ids.add(eid(rp.Id))
+            for lv in FilteredElementCollector(doc).OfClass(Level):
+                self.template_ids.add(eid(lv.Id))
+        plan = self.plan()
+        for rd in self.D['ref_planes']:
+            if rd['id'] in self.rp_map:
+                continue
+            n = X(rd['normal']); b = X(rd['bubble'])
+            match = None
+            for rp in have:
+                if rp in self.rp_map.values():
+                    continue
+                if abs(abs(rp.Normal.DotProduct(n)) - 1) < 1e-6 and abs((rp.BubbleEnd - b).DotProduct(n)) < 1e-6:
+                    if rp.Name == rd['name'] or rd['name'] == 'Reference Plane':
+                        match = rp
+                        break
+            if match is None and not create:
+                continue
+            if match is None:
+                d = X(rd['direction'])
+                third = b + n.CrossProduct(d)
+                cand_views = []
+                if abs(n.Z) > 0.99:
+                    ev = self.elev_for_dir(d)
+                    if ev:
+                        cand_views.append(ev)
+                cand_views.append(plan)
+                for v in self.views():
+                    if v not in cand_views:
+                        cand_views.append(v)
+                last = None
+                for v in cand_views:
+                    st = DB.SubTransaction(doc); st.Start()
+                    try:
+                        match = doc.FamilyCreate.NewReferencePlane2(b, X(rd['free']), third, v)
+                        st.Commit()
+                        break
+                    except Exception as ex:
+                        st.RollBack(); last = ex; match = None
+                if match is None:
+                    self.warn('ref plane %s: %s' % (rd['name'], last))
+                    continue
+                if rd['name'] and rd['name'] != 'Reference Plane':
+                    try:
+                        match.Name = rd['name']
+                    except Exception:
+                        pass
+                have.append(match)
+            try:
+                p = match.get_Parameter(BuiltInParameter.ELEM_REFERENCE_NAME)
+                if p and rd['is_reference'] is not None and not p.IsReadOnly:
+                    p.Set(rd['is_reference'])
+                if rd.get('defines_origin') == 1:
+                    q = match.get_Parameter(BuiltInParameter.DATUM_PLANE_DEFINES_ORIGIN)
+                    if q and not q.IsReadOnly:
+                        q.Set(1)
+                if rd.get('pinned') and not match.Pinned:
+                    match.Pinned = True
+            except Exception:
+                pass
+            self.rp_map[rd['id']] = match
+
+    def raw_plane(self, pd):
+        return SketchPlane.Create(self.doc, Plane.CreateByOriginAndBasis(X(pd['origin']), X(pd['xvec']), X(pd['yvec'])))
+
+    def sketch_plane(self, pd, raw=False):
+        n = X(pd['normal']); o = X(pd['origin'])
+        if raw or pd.get('name') in ('<not associated>', None):
+            return self.raw_plane(pd)
+        for rp in self.rp_map.values():
+            if rp.Normal.DotProduct(n) > 1 - 1e-6 and abs((rp.BubbleEnd - o).DotProduct(n)) < 1e-6:
+                try:
+                    return SketchPlane.Create(self.doc, rp.Id)
+                except Exception:
+                    pass
+        return self.raw_plane(pd)
+
+    def plane_for_line(self, c):
+        p0 = c.GetEndPoint(0)
+        d = (c.GetEndPoint(1) - p0).Normalize()
+        n = XYZ.BasisZ if abs(d.Z) < 0.99 else XYZ.BasisX
+        n = (n - d.Multiply(n.DotProduct(d))).Normalize()
+        return SketchPlane.Create(self.doc, Plane.CreateByNormalAndOrigin(n, p0))
+
+    def build_ref_lines(self):
+        for rl in self.D.get('ref_lines', []):
+            st = DB.SubTransaction(self.doc); st.Start()
+            try:
+                c = mk_curve(rl['curve'])
+                sp = self.raw_plane(rl['plane']) if rl.get('plane') else self.plane_for_line(c)
+                mc = self.doc.FamilyCreate.NewModelCurve(c, sp)
+                mc.ChangeToReferenceLine()
+                self.associate(mc, rl['assoc'])
+                st.Commit()
+                self.rl_map[rl['id']] = mc
+            except Exception as ex:
+                st.RollBack()
+                self.warn('reference line %s: %s' % (rl['id'], ex))
+
+    def build_free_curves(self):
+        styles = {}
+        for gs in FilteredElementCollector(self.doc).OfClass(GraphicsStyle):
+            styles[gs.Name] = gs
+        for fc in self.D.get('free_curves', []):
+            if (fc.get('line_style') or '').startswith('<'):
+                continue
+            st = DB.SubTransaction(self.doc); st.Start()
+            try:
+                c = mk_curve(fc['curve'])
+                sp = self.raw_plane(fc['plane']) if fc.get('plane') else self.plane_for_line(c)
+                if fc['class'] == 'SymbolicCurve':
+                    el = self.doc.FamilyCreate.NewSymbolicCurve(c, sp)
+                else:
+                    el = self.doc.FamilyCreate.NewModelCurve(c, sp)
+                gs = styles.get(fc.get('line_style'))
+                if gs is not None:
+                    try:
+                        el.LineStyle = gs
+                    except Exception:
+                        pass
+                self.associate(el, fc['assoc'])
+                st.Commit()
+            except Exception as ex:
+                st.RollBack()
+                self.warn('line %s: %s' % (fc['id'], ex))
+
+    # ---------- forms ----------
+    def make_profile(self, sk, pt, mode):
+        pp = sk['plane']
+        if mode == 'world':
+            return self.app.Create.NewCurveLoopsProfile(curve_arr_arr(sk['loops']))
+        t = Transform.Identity
+        xv = X(pp['xvec']); yv = X(pp['yvec'])
+        if mode == 'local_swap':
+            xv, yv = yv, xv
+        t.BasisX = xv; t.BasisY = yv; t.BasisZ = xv.CrossProduct(yv); t.Origin = pt
+        inv = t.Inverse
+        caa = CurveArrArray()
+        for lp in sk['loops']:
+            ca = CurveArray()
+            for cd in lp:
+                ca.Append(mk_curve(cd).CreateTransformed(inv))
+            caa.Append(ca)
+        return self.app.Create.NewCurveLoopsProfile(caa)
+
+    def volume(self, el):
+        ge = el.get_Geometry(Options())
+        v = 0.0
+        if ge is None:
+            return 0.0
+        for g in ge:
+            if isinstance(g, Solid):
+                v += g.Volume
+        return v
+
+    def associate(self, el, assoc):
+        for a in assoc:
+            fp = self.fm.get_Parameter(a['family_param'])
+            ep = None
+            if a.get('bip') and a['bip'] != 'INVALID':
+                try:
+                    ep = el.get_Parameter(getattr(BuiltInParameter, a['bip']))
+                except Exception:
+                    ep = None
+            if ep is None:
+                ep = el.LookupParameter(a['elem_param'])
+            if fp is None or ep is None:
+                self.warn('link %s -> %s: parameter missing' % (a['elem_param'], a['family_param']))
+                continue
+            try:
+                self.fm.AssociateElementParameterToFamilyParameter(ep, fp)
+            except Exception as ex:
+                self.warn('link %s -> %s: %s' % (a['elem_param'], a['family_param'], str(ex).split('\n')[0]))
+
+    def apply_common(self, el, fd):
+        doc = self.doc
+        if 'visibility' in fd:
+            try:
+                v = FamilyElementVisibility(FamilyElementVisibilityType.Model)
+                vv = fd['visibility']
+                v.IsShownInCoarse = vv['coarse']; v.IsShownInMedium = vv['medium']; v.IsShownInFine = vv['fine']
+                v.IsShownInTopBottom = vv['top_bottom']; v.IsShownInFrontBack = vv['front_back']; v.IsShownInLeftRight = vv['left_right']
+                el.SetVisibility(v)
+            except Exception as ex:
+                self.warn('visibility %s: %s' % (fd['id'], ex))
+        if fd.get('subcategory'):
+            try:
+                cat = doc.OwnerFamily.FamilyCategory
+                sub = None
+                for sc in cat.SubCategories:
+                    if sc.Name == fd['subcategory']:
+                        sub = sc
+                if sub is None:
+                    sub = doc.Settings.Categories.NewSubcategory(cat, fd['subcategory'])
+                el.Subcategory = sub
+            except Exception as ex:
+                self.warn('subcategory %s: %s' % (fd['subcategory'], ex))
+        if fd.get('material'):
+            try:
+                mid = None
+                for m in FilteredElementCollector(doc).OfClass(Material):
+                    if m.Name == fd['material']:
+                        mid = m.Id
+                if mid is None:
+                    mid = Material.Create(doc, fd['material'])
+                el.get_Parameter(BuiltInParameter.MATERIAL_ID_PARAM).Set(mid)
+            except Exception as ex:
+                self.warn('material %s: %s' % (fd['material'], ex))
+        if fd.get('visible') == 0:
+            try:
+                el.get_Parameter(BuiltInParameter.IS_VISIBLE_PARAM).Set(0)
+            except Exception:
+                pass
+        self.associate(el, fd.get('assoc', []))
+
+    def build_form(self, fd):
+        fc = self.doc.FamilyCreate
+        solid = fd.get('is_solid', True)
+        k = fd['kind']
+        if k == 'Extrusion':
+            sk = fd['sketch']
+            el = fc.NewExtrusion(solid, curve_arr_arr(sk['loops']), self.sketch_plane(sk['plane']), fd['end'])
+            el.StartOffset = fd['start']; el.EndOffset = fd['end']
+            return el
+        if k == 'Revolution':
+            sk = fd['sketch']
+            ax = mk_curve(fd['axis'])
+            if not ax.IsBound:
+                ax = Line.CreateBound(ax.Origin, ax.Origin + ax.Direction)
+            return fc.NewRevolution(solid, curve_arr_arr(sk['loops']), self.sketch_plane(sk['plane']), ax,
+                                    fd['start_angle'], fd['end_angle'])
+        if k == 'Blend':
+            return fc.NewBlend(solid, curve_arr(fd['top']['loops'][0]), curve_arr(fd['bottom']['loops'][0]),
+                               self.sketch_plane(fd['bottom']['plane']))
+        if k == 'Sweep':
+            if 'profile_sketch' not in fd:
+                raise Exception('sweep uses a profile family (%s) - not supported yet' % fd.get('profile_symbol'))
+            if 'path_sketch' in fd:
+                loops = fd['path_sketch']['loops']
+                spds = [('ref', fd['path_sketch']['plane']), ('raw', fd['path_sketch']['plane'])]
+            else:
+                loops = fd['path_3d']
+                spds = [('line', None)]
+            curves = []
+            for c in loops[0]:
+                curves.append(mk_curve(c))
+            pp = fd['profile_sketch']['plane']
+            o = X(pp['origin']); nrm = X(pp['normal'])
+            cands = []
+            for i in range(len(curves)):
+                c = curves[i]
+                for loc, prm in [(ProfilePlaneLocation.Start, 0.0), (ProfilePlaneLocation.End, 1.0), (ProfilePlaneLocation.MidPoint, 0.5)]:
+                    pt = c.Evaluate(prm, True)
+                    tan = c.ComputeDerivatives(prm, True).BasisX.Normalize()
+                    cands.append(((pt - o).GetLength() + abs(abs(tan.DotProduct(nrm)) - 1), i, loc, pt))
+            cands.sort(key=lambda t: t[0])
+            combos = []
+            for sc, i, loc, pt in cands[:2]:
+                for mode in ('local', 'local_swap', 'world'):
+                    for spk, spd in spds:
+                        combos.append((i, loc, pt, mode, spk, spd))
+
+            def make(cb):
+                i, loc, pt, mode, spk, spd = cb
+                path = CurveArray()
+                for cc in curves:
+                    path.Append(cc)
+                sp = self.plane_for_line(curves[0]) if spk == 'line' else self.sketch_plane(spd, raw=(spk == 'raw'))
+                return fc.NewSweep(solid, path, sp, self.make_profile(fd['profile_sketch'], pt, mode), i, loc)
+            best = None; last = None
+            for cb in combos:
+                st = DB.SubTransaction(self.doc); st.Start()
+                try:
+                    el = make(cb)
+                    self.doc.Regenerate()
+                    v = self.volume(el)
+                    if best is None or v > best[0] * 1.0001:
+                        best = (v, cb)
+                except Exception as ex:
+                    last = ex
+                st.RollBack()
+            if best is not None and best[0] > 1e-9:
+                el = make(best[1])
+                self.doc.Regenerate()
+                return el
+            raise Exception('sweep failed: %s' % last)
+        if k == 'SweptBlend':
+            if fd.get('PathSketch'):
+                c = mk_curve(fd['PathSketch']['loops'][0][0])
+                sp = self.sketch_plane(fd['PathSketch']['plane'])
+            else:
+                c = mk_curve(fd['selected_path'])
+                sp = self.plane_for_line(c)
+            ex = None
+            for mode in ('local', 'local_swap', 'world'):
+                st = DB.SubTransaction(self.doc); st.Start()
+                try:
+                    el = fc.NewSweptBlend(solid, c, sp, self.make_profile(fd['BottomSketch'], c.GetEndPoint(0), mode),
+                                          self.make_profile(fd['TopSketch'], c.GetEndPoint(1), mode))
+                    self.doc.Regenerate()
+                    if self.volume(el) > 1e-9:
+                        st.Commit()
+                        return el
+                    st.RollBack()
+                except Exception as e2:
+                    ex = e2
+                    st.RollBack()
+            if isinstance(c, Line):
+                el = fc.NewBlend(solid, curve_arr(fd['TopSketch']['loops'][0]), curve_arr(fd['BottomSketch']['loops'][0]),
+                                 self.sketch_plane(fd['BottomSketch']['plane']))
+                self.warn('swept blend %s rebuilt as a blend' % fd['id'])
+                return el
+            raise Exception('swept blend failed: %s' % ex)
+        raise Exception('unsupported form %s' % k)
+
+    def build_forms(self):
+        for fd in self.D['forms']:
+            st = DB.SubTransaction(self.doc); st.Start()
+            try:
+                el = self.build_form(fd)
+                self.apply_common(el, fd)
+                st.Commit()
+                self.form_map[fd['id']] = el
+                self.report['forms_ok'] += 1
+            except Exception as ex:
+                st.RollBack()
+                self.report['forms_fail'].append('%s %s: %s' % (fd['kind'], fd['id'], str(ex).split('\n')[0][:200]))
+
+    # ---------- faces ----------
+    def find_face(self, origin, normal, elements=None, tol=1e-4, near=0.0):
+        opt = Options(); opt.ComputeReferences = True
+        best = None
+        els = elements if elements is not None else list(self.form_map.values())
+        for el in els:
+            ge = el.get_Geometry(opt)
+            if ge is None:
+                continue
+            for g in ge:
+                if not isinstance(g, Solid):
+                    continue
+                for f in g.Faces:
+                    if not isinstance(f, PlanarFace) or f.FaceNormal.DotProduct(normal) < 0.999:
+                        continue
+                    off = abs((origin - f.Origin).DotProduct(f.FaceNormal))
+                    ir = f.Project(origin - f.FaceNormal.Multiply((origin - f.Origin).DotProduct(f.FaceNormal)))
+                    lat = ir.Distance if ir is not None else 1e3
+                    if off < tol and lat < tol:
+                        return f
+                    if off < tol and (best is None or lat < best[0]):
+                        best = (lat, f)
+                    elif near and off + lat < near and (best is None or off + lat < best[0]):
+                        best = (off + lat, f)
+        return best[1] if best is not None else None
+
+    # ---------- nested ----------
+    def _sym(self, nd):
+        fname = nd.get('variant_family') or nd['family']
+        fam = None
+        for f in FilteredElementCollector(self.doc).OfClass(Family):
+            if f.Name == fname:
+                fam = f
+        if fam is None:
+            return None
+        sym = None
+        for sid in fam.GetFamilySymbolIds():
+            s = self.doc.GetElement(sid)
+            if sym is None or s.Name == nd['type']:
+                sym = s
+        if not sym.IsActive:
+            sym.Activate()
+        return sym
+
+    def _check(self, fi, bz, bx):
+        self.doc.Regenerate()
+        T = fi.GetTransform()
+        return T.BasisZ.DotProduct(bz) > 0.999 and T.BasisX.DotProduct(bx) > 0.999
+
+    def _place_on_ref(self, ref, o, bx, bz, sym):
+        for rdir in (bx, bx.Negate()):
+            st = DB.SubTransaction(self.doc); st.Start()
+            try:
+                fi = self.doc.FamilyCreate.NewFamilyInstance(ref, o, rdir, sym)
+                if self._check(fi, bz, bx) and fi.get_BoundingBox(None) is not None:
+                    st.Commit()
+                    return fi
+            except Exception:
+                pass
+            st.RollBack()
+        return None
+
+    def place_instance(self, nd, sym):
+        doc = self.doc
+        tr = nd['transform']
+        o = X(tr['origin']); bx = X(tr['bx']); bz = X(tr['bz']); by = bz.CrossProduct(bx)
+        hc = nd.get('host_class')
+        fi = None
+        if hc == 'ReferencePlane' and nd.get('host_id') in self.rp_map:
+            fi = self._place_on_ref(self.rp_map[nd['host_id']].GetReference(), o, bx, bz, sym)
+        elif hc == 'RefLine' and nd.get('host_id') in self.rl_map:
+            # only the ':k:2' plane references of a reference line are safe; a failed placement on any other
+            # reference empties the nested family's geometry in Revit 2024
+            mc = self.rl_map[nd['host_id']]
+            for k in (0, 1, 2, 3):
+                ref = Reference.ParseFromStableRepresentation(doc, '%s:%d:2:SURFACE' % (mc.UniqueId, k))
+                fi = self._place_on_ref(ref, XYZ(o.X, o.Y, mc.GeometryCurve.GetEndPoint(0).Z), bx, bz, sym)
+                if fi is not None:
+                    break
+        elif nd.get('host_face_plane') and nd.get('host_id') in self.form_map:
+            hp = nd['host_face_plane']
+            f = self.find_face(X(hp['origin']), X(hp['normal']), [self.form_map[nd['host_id']]])
+            if f is not None:
+                fi = self._place_on_ref(f.Reference, o, bx, bz, sym)
+        if fi is None and hc not in (None, 'Level'):
+            self.warn('%s: original host (%s) not reproduced, placed free' % (nd['family'], hc))
+        if fi is None:
+            if abs(bz.Z - 1) < 1e-6:
+                fi = doc.FamilyCreate.NewFamilyInstance(o, sym, StructuralType.NonStructural)
+                ang = math.atan2(bx.Y, bx.X)
+                if abs(ang) > 1e-9:
+                    ElementTransformUtils.RotateElement(doc, fi.Id, Line.CreateBound(o, o + XYZ.BasisZ), ang)
+                if nd.get('mirrored'):
+                    self.report['limits'].append('%s: mirrored instance rebuilt as rotated (same look if symmetric)' % nd['family'])
+            else:
+                plan = self.plan()
+                for a1, a2 in ((bx, by), (by, bx)):
+                    st = DB.SubTransaction(doc); st.Start()
+                    try:
+                        rp = doc.FamilyCreate.NewReferencePlane2(o, o + a1, o + a2, plan)
+                        rp.Name = 'RFD host %s' % nd['id']
+                        rp.get_Parameter(BuiltInParameter.ELEM_REFERENCE_NAME).Set(14)
+                        st.Commit()
+                    except Exception:
+                        st.RollBack()
+                        continue
+                    fi = self._place_on_ref(rp.GetReference(), o, bx, bz, sym)
+                    if fi is not None:
+                        break
+                if fi is None:
+                    raise Exception('tilted placement failed (family must be work-plane based)')
+        for k, v in nd['inst_values'].items():
+            if k in SKIP_INST:
+                continue
+            p = fi.LookupParameter(k)
+            if p is not None and not p.IsReadOnly:
+                try:
+                    p.Set(v)
+                except Exception:
+                    pass
+        doc.Regenerate()
+        d = fi.GetTransform().Origin - o
+        if d.GetLength() > 1e-6:
+            ElementTransformUtils.MoveElement(doc, fi.Id, -d)
+        return fi
+
+    def build_nested(self):
+        for nd in self.D['nested_instances']:
+            sym = self._sym(nd)
+            if sym is None:
+                self.warn('nested family %s not loaded' % (nd.get('variant_family') or nd['family']))
+                continue
+            st = DB.SubTransaction(self.doc); st.Start()
+            try:
+                fi = self.place_instance(nd, sym)
+                self.associate(fi, nd['assoc'])
+                if nd.get('visibility'):
+                    self.apply_common(fi, {'id': nd['id'], 'visibility': nd['visibility']})
+                st.Commit()
+                self.inst_map[nd['id']] = fi
+                self.report['nested_ok'] += 1
+            except Exception as ex:
+                st.RollBack()
+                self.warn('place %s: %s' % (nd['family'], str(ex).split('\n')[0]))
+
+    # ---------- connectors ----------
+    def build_connectors(self):
+        doc = self.doc
+        for cd in self.D['connectors']:
+            origin = X(cd['origin']); normal = X(cd['normal'])
+            face = self.find_face(origin, normal, near=0.1)
+            ref = face.Reference if face is not None else None
+            if face is not None:
+                pass
+            else:
+                t = normal.CrossProduct(XYZ.BasisZ if abs(normal.Z) < 0.99 else XYZ.BasisX).Normalize()
+                u = normal.CrossProduct(t)
+                r = cd.get('radius') or (max(cd.get('width') or 0.2, cd.get('height') or 0.2) / 2.0)
+                spl = SketchPlane.Create(doc, Plane.CreateByOriginAndBasis(origin, t, u))
+                ca = CurveArray()
+                ca.Append(Arc.Create(origin, r, 0, math.pi, t, u))
+                ca.Append(Arc.Create(origin, r, math.pi, 2 * math.pi, t, u))
+                caa = CurveArrArray(); caa.Append(ca)
+                disk = doc.FamilyCreate.NewExtrusion(True, caa, spl, -1.0 / 256)
+                disk.get_Parameter(BuiltInParameter.IS_VISIBLE_PARAM).Set(0)
+                doc.Regenerate()
+                opt = Options(); opt.ComputeReferences = True
+                for g in disk.get_Geometry(opt):
+                    if isinstance(g, Solid):
+                        for f in g.Faces:
+                            if isinstance(f, PlanarFace) and f.FaceNormal.DotProduct(normal) > 0.999:
+                                ref = f.Reference
+                self.report['limits'].append('connector at %s hosted on a hidden helper disk' % [round(v, 3) for v in cd['origin']])
+            try:
+                if cd['domain'] == 'DomainPiping':
+                    ce = ConnectorElement.CreatePipeConnector(doc, getattr(PipeSystemType, cd['system'], PipeSystemType.Global), ref)
+                elif cd['domain'] == 'DomainHvac':
+                    ce = ConnectorElement.CreateDuctConnector(doc, getattr(DuctSystemType, cd['system'], DuctSystemType.Global),
+                                                              getattr(ConnectorProfileType, cd['shape']), ref)
+                elif cd['domain'] == 'DomainElectrical':
+                    ce = ConnectorElement.CreateElectricalConnector(doc, getattr(ElectricalSystemType, cd['system']), ref)
+                elif cd['domain'] == 'DomainCableTrayConduit':
+                    ce = ConnectorElement.CreateConduitConnector(doc, ref)
+                else:
+                    self.warn('connector domain %s not supported' % cd['domain'])
+                    continue
+            except Exception as ex:
+                self.warn('connector: %s' % str(ex).split('\n')[0])
+                continue
+            dv = origin - ce.Origin
+            if dv.GetLength() > 1e-6:
+                try:
+                    ElementTransformUtils.MoveElement(doc, ce.Id, dv)
+                except Exception:
+                    pass
+            for nm, bip in (('radius', 'CONNECTOR_RADIUS'), ('width', 'CONNECTOR_WIDTH'), ('height', 'CONNECTOR_HEIGHT')):
+                if cd.get(nm):
+                    p = ce.get_Parameter(getattr(BuiltInParameter, bip))
+                    if p is not None and not p.IsReadOnly:
+                        try:
+                            p.Set(cd[nm])
+                        except Exception:
+                            pass
+            for k, v in cd['params'].items():
+                p = ce.LookupParameter(k)
+                if p is None or p.IsReadOnly:
+                    continue
+                try:
+                    if p.StorageType == StorageType.Double and isinstance(v, float):
+                        p.Set(v)
+                    elif p.StorageType == StorageType.Integer and isinstance(v, int):
+                        p.Set(v)
+                    elif p.StorageType == StorageType.String and v:
+                        p.Set(v)
+                except Exception:
+                    pass
+            self.associate(ce, cd['assoc'])
+            self.report['connectors_ok'] += 1
