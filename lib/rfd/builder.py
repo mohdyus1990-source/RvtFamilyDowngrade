@@ -421,7 +421,48 @@ class Builder(object):
             try:
                 self.fm.AssociateElementParameterToFamilyParameter(ep, fp)
             except Exception as ex:
+                if self._link_other_size(el, a, fp):
+                    continue
                 self.warn('link %s -> %s: %s' % (a['elem_param'], a['family_param'], str(ex).split('\n')[0]))
+
+    def _link_other_size(self, el, a, fp):
+        """Some Revit versions show a pipe connector by Diameter, others by Radius. When the original link
+        (e.g. Radius -> Nominal Radius) is refused, link the other one to a parameter that is twice / half of it."""
+        pairs = {'CONNECTOR_RADIUS': ('CONNECTOR_DIAMETER', '%s * 2', ' Diameter'),
+                 'CONNECTOR_DIAMETER': ('CONNECTOR_RADIUS', '%s / 2', ' Radius')}
+        if a.get('bip') not in pairs:
+            return False
+        other, form, suffix = pairs[a['bip']]
+        ep = el.get_Parameter(getattr(BuiltInParameter, other))
+        if ep is None or not self.fm.CanElementParameterBeAssociated(ep):
+            return False
+        src = a['family_param']
+        want = (form % src).replace(' ', '').lower()
+        alt = ('2*%s' % src).replace(' ', '').lower() if '* 2' in form else want
+        target = None
+        # formulas are set at the end of the build, so match on the exported formulas
+        for pd in self.D['parameters']:
+            f = (pd.get('formula') or '').replace(' ', '').lower()
+            if f in (want, alt) and bool(pd.get('instance')) == fp.IsInstance:
+                target = self.fm.get_Parameter(pd['name'])
+                if target is not None:
+                    break
+        if target is None:
+            name = src.replace('Radius', 'Diameter') if suffix == ' Diameter' else src.replace('Diameter', 'Radius')
+            if name == src or self.fm.get_Parameter(name) is not None:
+                name = src + ' RFD' + suffix
+            try:
+                target = self.fm.AddParameter(name, fp.Definition.GetGroupTypeId(), fp.Definition.GetDataType(), fp.IsInstance)
+                self.fm.SetFormula(target, form % src)
+            except Exception:
+                return False
+        try:
+            self.fm.AssociateElementParameterToFamilyParameter(ep, target)
+        except Exception:
+            return False
+        self.report['limits'].append('connector %s linked through %s = %s (this Revit shows %s)' % (
+            a['elem_param'], target.Definition.Name, form % src, ep.Definition.Name))
+        return True
 
     def apply_common(self, el, fd):
         doc = self.doc

@@ -86,10 +86,11 @@ gaps, such as a parameter-to-connector link that could not be restored, skipped 
 rebuilt as fixed geometry. A family can look right in 3D and still behave differently when you change a type
 or connect it to a system. The next versions aim to catch that for you:
 
-- [ ] **Flex test:** at export, record each type's size, volume and key parameter values. After the rebuild,
-      cycle every type and compare.
-- [ ] **Connector check:** compare connector size, flow direction and system type with the original.
-- [ ] **Clear verdict:** a PASS / WARN / FAIL line per family at the top of the report.
+- [x] **Flex test (0.2):** export records each type's size, volume and parameter values; rebuild cycles every
+      type and compares.
+- [x] **Connector check (0.2):** connector count and size compared with the original.
+- [x] **Clear verdict (0.2):** a PASS / WARN / FAIL line per family at the top of the report.
+- [ ] **Connector flow direction and system type** in the check.
 - [ ] **Fewer skipped sketch dimensions** and parametric arrays rebuilt as arrays.
 
 Tell us what you check first on a rebuilt family: open an issue. That decides what gets built first.

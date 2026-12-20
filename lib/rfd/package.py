@@ -4,7 +4,7 @@ import Autodesk.Revit.DB as DB
 from Autodesk.Revit.DB import *
 from .common import VERSION, eid, safe_name
 from .builder import Builder
-from . import constraints, templates, txn
+from . import constraints, templates, txn, verify
 
 def _stem(title):
     return title[:-4] if title.lower().endswith('.rfa') else title
@@ -71,6 +71,14 @@ def build_family(app, D, pkg_dir, docs, target_doc=None, tweaks=None):
     return b
 
 
+def _check(report, ref, doc):
+    try:
+        verify.verdict(report, ref, verify.fingerprint(doc))
+    except Exception as ex:
+        report['verify'] = {'result': 'NOT CHECKED', 'checked': 0, 'fails': [],
+                            'warns': ['check failed: %s' % str(ex).split('\n')[0]]}
+
+
 def _needs_work_plane(manifest, pkg_dir):
     """Families placed tilted inside a parent must be work-plane based to be placed that way."""
     out = set()
@@ -105,6 +113,8 @@ def rebuild_package(app, pkg_dir, out_dir=None, save=True, progress=None):
     wp = _needs_work_plane(manifest, pkg_dir)
     docs = {}
     reports = {}
+    refs = {}
+    paths = {}
     root = manifest['root']
     master_path = None
     try:
@@ -123,9 +133,13 @@ def rebuild_package(app, pkg_dir, out_dir=None, save=True, progress=None):
             if fams[name].get('arrays'):
                 b.report['limits'].append('%d array(s) rebuilt as fixed geometry' % fams[name]['arrays'])
             b.report['export_warnings'] = fams[name].get('warnings', [])
+            refs[name] = D.get('fingerprint')
+            if not save:
+                _check(b.report, refs[name], b.doc)
             reports[name] = b.report
             if save:
                 path = os.path.join(out_dir if name == root else nested_dir, safe_name(name) + '.rfa')
+                paths[name] = path
                 opt = SaveAsOptions()
                 opt.OverwriteExistingFile = True
                 b.doc.SaveAs(path, opt)
@@ -139,7 +153,33 @@ def rebuild_package(app, pkg_dir, out_dir=None, save=True, progress=None):
                     docs[n].Close(False)
                 except Exception:
                     pass
-    summary = {'tool': 'RvtFamilyDowngrade', 'tool_version': VERSION, 'target_revit': app.VersionNumber,
+    if save:
+        # check the saved files as the user will open them (formulas and lookups are evaluated on open)
+        for name in order:
+            if name not in paths:
+                continue
+            if progress:
+                progress('Checking %s' % name)
+            d = None
+            try:
+                d = app.OpenDocumentFile(paths[name])
+                _check(reports[name], refs.get(name), d)
+            except Exception as ex:
+                reports[name]['verify'] = {'result': 'NOT CHECKED', 'checked': 0, 'fails': [],
+                                           'warns': ['check failed: %s' % str(ex).split('\n')[0]]}
+            finally:
+                if d is not None:
+                    try:
+                        d.Close(False)
+                    except Exception:
+                        pass
+    rank = {'PASS': 0, 'NOT CHECKED': 1, 'WARN': 2, 'FAIL': 3}
+    overall = 'PASS'
+    for r in reports.values():
+        v = r.get('verify', {}).get('result', 'NOT CHECKED')
+        if rank[v] > rank[overall]:
+            overall = v
+    summary = {'tool': 'RvtFamilyDowngrade', 'result': overall, 'tool_version': VERSION, 'target_revit': app.VersionNumber,
                'source_revit': manifest.get('source_revit'), 'root': root, 'master': master_path,
                'built': datetime.datetime.now().isoformat(timespec='seconds'), 'families': reports}
     if save:
@@ -156,6 +196,13 @@ def text_report(summary):
                                                                 summary['source_revit'], summary['target_revit']))
     L.append('Master: %s' % summary.get('master'))
     L.append('')
+    L.append('RESULT: %s' % summary.get('result', 'NOT CHECKED'))
+    for name, r in summary['families'].items():
+        v = r.get('verify', {})
+        L.append('  [%s] %s  (%d type(s) compared with the original)' % (v.get('result', 'NOT CHECKED'), name, v.get('checked', 0)))
+    L.append('  PASS = same size, volume and connectors in every type checked. WARN = matches, but read the notes.')
+    L.append('  FAIL = geometry or connectors differ: do not use this family until you have fixed it.')
+    L.append('')
     for name, r in summary['families'].items():
         c = r.get('constraints', {})
         L.append('== %s' % name)
@@ -164,6 +211,11 @@ def text_report(summary):
             r['connectors_total'], r['params_added']))
         L.append('  locks %d   dims %d   labels %d   angles %d   sketch dims skipped %d' % (
             c.get('locks_ok', 0), c.get('dims_ok', 0), c.get('labels_ok', 0), c.get('angles_ok', 0), c.get('sketch_skipped', 0)))
+        v = r.get('verify', {})
+        for m in v.get('fails', []):
+            L.append('  [FAIL] %s' % m)
+        for m in v.get('warns', []):
+            L.append('  [WARN] %s' % m)
         for k in ('forms_fail', 'formulas_fail', 'limits', 'export_warnings', 'warnings', 'deleted_on_commit'):
             for m in r.get(k, []):
                 L.append('  [%s] %s' % (k, m))

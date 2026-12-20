@@ -1,8 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 - in testing
 
-- README: roadmap for the next versions (flex test, connector check, PASS/WARN/FAIL verdict).
+- **Check after rebuild.** Export now measures the family in every type (up to 25): volume, overall size,
+  connectors and parameter values. Rebuild opens each saved family, measures it the same way and compares.
+- **PASS / WARN / FAIL** per family at the top of the report. FAIL = volume, size or connectors differ.
+  WARN = geometry matches, but read the notes (parameter values, skipped sketch dimensions, warnings).
+- **Connector size links.** When Revit refuses a connector link such as `Radius -> Nominal Radius` (Revit 2024
+  shows pipe connectors by Diameter), the Diameter is linked to the matching parameter
+  (e.g. `Nominal Diameter = Nominal Radius * 2`), or one is created.
+- Packages exported with 0.1 still rebuild; they show NOT CHECKED. Export again to get the check.
+- README: roadmap for the next versions.
 
 ## 0.1.1 - 2026-12-18
 

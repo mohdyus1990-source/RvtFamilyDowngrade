@@ -3,7 +3,7 @@
 import math
 from Autodesk.Revit.DB import XYZ, Line, Arc, Ellipse, HermiteSpline, CurveArray, CurveArrArray
 
-VERSION = '0.1.1'
+VERSION = '0.2.0'
 
 
 def eid(x):

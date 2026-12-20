@@ -49,7 +49,7 @@ def main():
         return
     lines = ['Rebuilt %d famil%s:' % (len(results), 'y' if len(results) == 1 else 'ies')]
     for s in results:
-        lines.append('- %s' % s['master'])
+        lines.append('- [%s] %s' % (s.get('result', 'NOT CHECKED'), s['master']))
     if failed:
         lines.append('')
         lines.append('Failed:')

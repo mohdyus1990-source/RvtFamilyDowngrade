@@ -5,6 +5,7 @@ import os, json, datetime
 import Autodesk.Revit.DB as DB
 from Autodesk.Revit.DB import *
 from .common import VERSION, eid, xyz, curve_js, safe_name
+from . import verify
 
 REF_KINDS = ['Left', 'CenterLeftRight', 'Right', 'Front', 'CenterFrontBack', 'Back', 'Bottom',
              'CenterElevation', 'Top', 'StrongReference', 'WeakReference']
@@ -453,6 +454,11 @@ class _Exporter(object):
                         bmin = [min(bmin[0], b.Min.X), min(bmin[1], b.Min.Y), min(bmin[2], b.Min.Z)]
                         bmax = [max(bmax[0], b.Max.X), max(bmax[1], b.Max.Y), max(bmax[2], b.Max.Z)]
         data['bbox'] = [bmin, bmax]
+        try:
+            data['fingerprint'] = verify.fingerprint(self.doc)
+        except Exception as ex:
+            data['fingerprint'] = None
+            self.warn.append('could not measure types for the check: %s' % str(ex).split('\n')[0])
         data['export_warnings'] = self.warn
         return data
 
