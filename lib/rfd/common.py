@@ -3,7 +3,7 @@
 import math
 from Autodesk.Revit.DB import XYZ, Line, Arc, Ellipse, HermiteSpline, CurveArray, CurveArrArray
 
-VERSION = '0.2.0'
+VERSION = '0.2.1'
 
 
 def eid(x):
@@ -88,3 +88,20 @@ def curve_arr_arr(loops):
     for lp in loops:
         caa.Append(curve_arr(lp))
     return caa
+
+
+def ensure_db_names(g, path):
+    """Under the CPython engine `from Autodesk.Revit.DB import *` can leave names out (seen with XYZ, Line,
+    FilteredElementCollector). Fill every capitalised name the module uses from Autodesk.Revit.DB."""
+    import re
+    import Autodesk.Revit.DB as _DB
+    try:
+        with open(path, encoding='utf-8') as fh:
+            src = fh.read()
+    except Exception:
+        return
+    for nm in set(re.findall(r'\b([A-Z][A-Za-z0-9]+)\b', src)):
+        if nm not in g:
+            v = getattr(_DB, nm, None)
+            if v is not None:
+                g[nm] = v

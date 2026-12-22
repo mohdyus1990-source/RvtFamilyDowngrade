@@ -5,6 +5,8 @@ from Autodesk.Revit.DB import *
 from .common import VERSION, eid, safe_name
 from .builder import Builder
 from . import constraints, templates, txn, verify
+from .common import ensure_db_names as _edn
+_edn(globals(), __file__)
 
 def _stem(title):
     return title[:-4] if title.lower().endswith('.rfa') else title
@@ -61,6 +63,8 @@ def build_family(app, D, pkg_dir, docs, target_doc=None, tweaks=None):
             raise Exception('%s: main build failed - %s' % (D.get('family_name'), err))
         b.report['constraints'] = constraints.rebuild(b)
         b.set_formulas()
+        for m in constraints.flex_repair(b):
+            b.report['limits' if m.startswith('removed') else 'warnings'].append(m)
     except Exception:
         if target_doc is None:
             try:
@@ -71,9 +75,9 @@ def build_family(app, D, pkg_dir, docs, target_doc=None, tweaks=None):
     return b
 
 
-def _check(report, ref, doc):
+def _check(report, ref, doc, rename=None):
     try:
-        verify.verdict(report, ref, verify.fingerprint(doc))
+        verify.verdict(report, ref, verify.fingerprint(doc, strict=True), rename)
     except Exception as ex:
         report['verify'] = {'result': 'NOT CHECKED', 'checked': 0, 'fails': [],
                             'warns': ['check failed: %s' % str(ex).split('\n')[0]]}
@@ -114,6 +118,7 @@ def rebuild_package(app, pkg_dir, out_dir=None, save=True, progress=None):
     docs = {}
     reports = {}
     refs = {}
+    renames = {}
     paths = {}
     root = manifest['root']
     master_path = None
@@ -134,8 +139,9 @@ def rebuild_package(app, pkg_dir, out_dir=None, save=True, progress=None):
                 b.report['limits'].append('%d array(s) rebuilt as fixed geometry' % fams[name]['arrays'])
             b.report['export_warnings'] = fams[name].get('warnings', [])
             refs[name] = D.get('fingerprint')
+            renames[name] = getattr(b, 'type_rename', {})
             if not save:
-                _check(b.report, refs[name], b.doc)
+                _check(b.report, refs[name], b.doc, renames[name])
             reports[name] = b.report
             if save:
                 path = os.path.join(out_dir if name == root else nested_dir, safe_name(name) + '.rfa')
@@ -163,7 +169,7 @@ def rebuild_package(app, pkg_dir, out_dir=None, save=True, progress=None):
             d = None
             try:
                 d = app.OpenDocumentFile(paths[name])
-                _check(reports[name], refs.get(name), d)
+                _check(reports[name], refs.get(name), d, renames.get(name))
             except Exception as ex:
                 reports[name]['verify'] = {'result': 'NOT CHECKED', 'checked': 0, 'fails': [],
                                            'warns': ['check failed: %s' % str(ex).split('\n')[0]]}
@@ -209,8 +215,9 @@ def text_report(summary):
         L.append('  forms %d/%d   nested %d/%d   connectors %d/%d   params added %d' % (
             r['forms_ok'], r['forms_total'], r['nested_ok'], r['nested_total'], r['connectors_ok'],
             r['connectors_total'], r['params_added']))
-        L.append('  locks %d   dims %d   labels %d   angles %d   sketch dims skipped %d' % (
-            c.get('locks_ok', 0), c.get('dims_ok', 0), c.get('labels_ok', 0), c.get('angles_ok', 0), c.get('sketch_skipped', 0)))
+        L.append('  locks %d   dims %d   labels %d   angles %d   sketch locks %d   sketch dims skipped %d' % (
+            c.get('locks_ok', 0), c.get('dims_ok', 0), c.get('labels_ok', 0), c.get('angles_ok', 0),
+            c.get('sketch_ok', 0), c.get('sketch_skipped', 0)))
         v = r.get('verify', {})
         for m in v.get('fails', []):
             L.append('  [FAIL] %s' % m)

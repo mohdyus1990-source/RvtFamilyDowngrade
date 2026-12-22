@@ -1,12 +1,15 @@
 # RvtFamilyDowngrade - rebuild one family in the OLDER Revit (2023-2024) from its exported JSON.
 import os, math, tempfile, uuid
 import Autodesk.Revit.DB as DB
+from System.Collections.Generic import List
 from Autodesk.Revit.DB import *
 from Autodesk.Revit.DB.Plumbing import PipeSystemType
 from Autodesk.Revit.DB.Mechanical import DuctSystemType
 from Autodesk.Revit.DB.Electrical import ElectricalSystemType
 from Autodesk.Revit.DB.Structure import StructuralType
 from .common import eid, X, mk_curve, curve_arr, curve_arr_arr
+from .common import ensure_db_names as _edn
+_edn(globals(), __file__)
 
 SKIP_INST = ('Offset from Host', 'Elevation from Level', 'Offset', 'Elevation', 'Host', 'Level')
 
@@ -44,6 +47,46 @@ def find_unit(type_id):
     return None
 
 
+def _loop_bbox(loop):
+    xs = []; ys = []; zs = []
+    for c in loop:
+        for k in ('p0', 'p1', 'center'):
+            if k in c:
+                xs.append(c[k][0]); ys.append(c[k][1]); zs.append(c[k][2])
+        for p in c.get('pts', []):
+            xs.append(p[0]); ys.append(p[1]); zs.append(p[2])
+    if not xs:
+        return None
+    return (min(xs), min(ys), min(zs), max(xs), max(ys), max(zs))
+
+
+def _inside(a, b, tol=1e-9):
+    return all(a[i] >= b[i] - tol for i in range(3)) and all(a[i + 3] <= b[i + 3] + tol for i in range(3))
+
+
+def _loop_groups(loops):
+    """Outer loops, each with the loops whose box lies inside it (holes)."""
+    boxes = [_loop_bbox(lp) for lp in loops]
+    outer = []
+    for i, bi in enumerate(boxes):
+        if bi is None:
+            continue
+        host = False
+        for j, bj in enumerate(boxes):
+            if i != j and bj is not None and _inside(bi, bj) and not _inside(bj, bi):
+                host = True
+        if not host:
+            outer.append(i)
+    groups = []
+    for i in outer:
+        g = [loops[i]]
+        for j, bj in enumerate(boxes):
+            if j != i and j not in outer and bj is not None and _inside(bj, boxes[i]):
+                g.append(loops[j])
+        groups.append(g)
+    return groups
+
+
 class Builder(object):
     def __init__(self, app, data, template, doc=None, generic_template=False):
         self.app = app
@@ -54,6 +97,8 @@ class Builder(object):
         self.rp_map = {}
         self.rl_map = {}
         self.form_map = {}
+        self.form_data = {}
+        self.extra_forms = {}
         self.inst_map = {}
         self.formulas = []
         self.report = {'family': data.get('family_name'), 'template': template, 'forms_ok': 0, 'forms_total': len(data['forms']),
@@ -111,23 +156,23 @@ class Builder(object):
 
     # ---------- parameters & types ----------
     def _add_shared(self, pd):
+        # One small shared-parameter file per GUID: the same name can come with different GUIDs
+        # (manufacturer families often do), and one file cannot hold the same name twice.
         app = self.app
         old = app.SharedParametersFilename
-        tmp = os.path.join(tempfile.gettempdir(), 'rfd_shared_params.txt')
-        if not os.path.exists(tmp):
-            open(tmp, 'w').close()
+        folder = os.path.join(tempfile.gettempdir(), 'rfd_shared_params')
+        if not os.path.isdir(folder):
+            os.makedirs(folder)
+        tmp = os.path.join(folder, '%s.txt' % pd['guid'])
+        open(tmp, 'w').close()
         app.SharedParametersFilename = tmp
         try:
             df = app.OpenSharedParameterFile()
-            grp = df.Groups.get_Item('RFD')
-            if grp is None:
-                grp = df.Groups.Create('RFD')
-            ed = grp.Definitions.get_Item(pd['name'])
-            if ed is None or str(ed.GUID) != pd['guid']:
-                from System import Guid
-                opt = ExternalDefinitionCreationOptions(pd['name'], find_spec(pd['spec']))
-                opt.GUID = Guid(pd['guid'])
-                ed = grp.Definitions.Create(opt)
+            grp = df.Groups.Create('RFD')
+            from System import Guid
+            opt = ExternalDefinitionCreationOptions(pd['name'], find_spec(pd['spec']))
+            opt.GUID = Guid(pd['guid'])
+            ed = grp.Definitions.Create(opt)
             return self.fm.AddParameter(ed, find_group(pd['group']), pd['instance'])
         finally:
             try:
@@ -168,6 +213,9 @@ class Builder(object):
             tnames.append(n if n.strip() else fam_name)
         if not tnames:
             tnames = [fam_name]
+        self.type_rename = {}
+        for i in range(len(self.D['types'])):
+            self.type_rename[self.D['types'][i]] = tnames[i]
         have = {}
         for t in fm.Types:
             have[t.Name] = t
@@ -511,9 +559,40 @@ class Builder(object):
         k = fd['kind']
         if k == 'Extrusion':
             sk = fd['sketch']
-            el = fc.NewExtrusion(solid, curve_arr_arr(sk['loops']), self.sketch_plane(sk['plane']), fd['end'])
-            el.StartOffset = fd['start']; el.EndOffset = fd['end']
-            return el
+            sp = self.sketch_plane(sk['plane'])
+            # a very thin end value is refused as the initial depth: start with 1 ft, then set the offsets
+            depth = fd['end'] if abs(fd['end']) > 0.01 else 1.0
+            try:
+                st = DB.SubTransaction(self.doc); st.Start()
+                el = fc.NewExtrusion(solid, curve_arr_arr(sk['loops']), sp, depth)
+                self.doc.Regenerate()
+                st.Commit()
+                els = [el]
+            except Exception:
+                if st.HasStarted() and not st.HasEnded():
+                    st.RollBack()
+                # side-by-side profiles that almost touch can fail in the older Revit as one sketch:
+                # build each outer loop (with the loops inside it) as its own extrusion
+                groups = _loop_groups(sk['loops'])
+                if len(groups) < 2:
+                    raise
+                els = []
+                for g in groups:
+                    els.append(fc.NewExtrusion(solid, curve_arr_arr(g), sp, depth))
+                self.extra_forms.setdefault(fd['id'], []).extend(els[1:])
+                self.report['limits'].append('extrusion %s: %d side-by-side profiles built as %d extrusions'
+                                             % (fd['id'], len(groups), len(groups)))
+            for el in els:
+                for a, b2 in (('StartOffset', 'EndOffset'), ('EndOffset', 'StartOffset')):
+                    try:
+                        setattr(el, a, fd['start'] if a == 'StartOffset' else fd['end'])
+                        setattr(el, b2, fd['start'] if b2 == 'StartOffset' else fd['end'])
+                        break
+                    except Exception:
+                        continue
+            for el in els[1:]:
+                self.apply_common(el, fd)
+            return els[0]
         if k == 'Revolution':
             sk = fd['sketch']
             ax = mk_curve(fd['axis'])
@@ -613,6 +692,7 @@ class Builder(object):
                 self.apply_common(el, fd)
                 st.Commit()
                 self.form_map[fd['id']] = el
+                self.form_data[fd['id']] = fd
                 self.report['forms_ok'] += 1
             except Exception as ex:
                 st.RollBack()
@@ -623,8 +703,25 @@ class Builder(object):
         opt = Options(); opt.ComputeReferences = True
         best = None
         els = elements if elements is not None else list(self.form_map.values())
+        geos = []
         for el in els:
             ge = el.get_Geometry(opt)
+            has = False
+            if ge is not None:
+                for g in ge:
+                    if isinstance(g, Solid) and g.Faces.Size:
+                        has = True
+            if has:
+                geos.append(ge)
+            else:
+                # joined with others or cut by a void: the solid lives in the GeomCombination
+                for gc in FilteredElementCollector(self.doc).OfClass(GeomCombination):
+                    try:
+                        if gc.Contains(el):
+                            geos.append(gc.get_Geometry(opt))
+                    except Exception:
+                        pass
+        for ge in geos:
             if ge is None:
                 continue
             for g in ge:
@@ -710,8 +807,6 @@ class Builder(object):
                 ang = math.atan2(bx.Y, bx.X)
                 if abs(ang) > 1e-9:
                     ElementTransformUtils.RotateElement(doc, fi.Id, Line.CreateBound(o, o + XYZ.BasisZ), ang)
-                if nd.get('mirrored'):
-                    self.report['limits'].append('%s: mirrored instance rebuilt as rotated (same look if symmetric)' % nd['family'])
             else:
                 plan = self.plan()
                 for a1, a2 in ((bx, by), (by, bx)):
@@ -742,7 +837,29 @@ class Builder(object):
         d = fi.GetTransform().Origin - o
         if d.GetLength() > 1e-6:
             ElementTransformUtils.MoveElement(doc, fi.Id, -d)
+        if nd.get('mirrored') and not fi.Mirrored:
+            self._mirror(fi, nd, o)
         return fi
+
+    def _mirror(self, fi, nd, o):
+        """Placed with the original X and Z axes, the instance's Y points the other way: mirror it across
+        the plane through its origin with that Y as normal, which gives the original (mirrored) transform."""
+        doc = self.doc
+        want = X(nd['transform']['by'])
+        st = DB.SubTransaction(doc); st.Start()
+        try:
+            ids = List[ElementId]()
+            ids.Add(fi.Id)
+            t = fi.GetTransform()
+            ElementTransformUtils.MirrorElements(doc, ids, Plane.CreateByNormalAndOrigin(t.BasisY, t.Origin), False)
+            doc.Regenerate()
+            t2 = fi.GetTransform()
+            if t2.BasisY.DotProduct(want) < 0.999 or t2.Origin.DistanceTo(o) > 1e-6:
+                raise Exception('mirror did not land on the original transform')
+            st.Commit()
+        except Exception as ex:
+            st.RollBack()
+            self.report['limits'].append('%s: mirrored instance rebuilt as rotated (%s)' % (nd['family'], str(ex).split(chr(10))[0][:80]))
 
     def build_nested(self):
         for nd in self.D['nested_instances']:

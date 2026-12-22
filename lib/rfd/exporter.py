@@ -6,6 +6,8 @@ import Autodesk.Revit.DB as DB
 from Autodesk.Revit.DB import *
 from .common import VERSION, eid, xyz, curve_js, safe_name
 from . import verify
+from .common import ensure_db_names as _edn
+_edn(globals(), __file__)
 
 REF_KINDS = ['Left', 'CenterLeftRight', 'Right', 'Front', 'CenterFrontBack', 'Back', 'Bottom',
              'CenterElevation', 'Top', 'StrongReference', 'WeakReference']
@@ -29,6 +31,7 @@ def _sketch_js(sk):
 
 class _Exporter(object):
     def __init__(self, doc, pkg_dir, name):
+        self.template_host = 0
         self.doc = doc
         self.fm = doc.FamilyManager
         self.pkg_dir = pkg_dir
@@ -157,18 +160,27 @@ class _Exporter(object):
                         'defines_origin': do.AsInteger() if do else None, 'pinned': bool(rp.Pinned)})
         data['ref_planes'] = rps
 
+    def _forms(self, cls):
+        # A face-based template carries a stand-in host block that Revit never loads into projects and that
+        # cannot be deleted. The older Revit's template has its own, so it is not exported.
+        for e in FilteredElementCollector(self.doc).OfClass(cls):
+            if not DocumentValidation.CanDeleteElement(self.doc, e.Id):
+                self.template_host += 1
+                continue
+            yield e
+
     def forms(self, data):
         doc = self.doc
         forms = []
-        for e in FilteredElementCollector(doc).OfClass(Extrusion):
+        for e in self._forms(Extrusion):
             d = self.common(e); d['kind'] = 'Extrusion'; d['sketch'] = _sketch_js(e.Sketch)
             d['start'] = e.StartOffset; d['end'] = e.EndOffset
             forms.append(d)
-        for e in FilteredElementCollector(doc).OfClass(Revolution):
+        for e in self._forms(Revolution):
             d = self.common(e); d['kind'] = 'Revolution'; d['sketch'] = _sketch_js(e.Sketch)
             d['axis'] = curve_js(e.Axis.GeometryCurve); d['start_angle'] = e.StartAngle; d['end_angle'] = e.EndAngle
             forms.append(d)
-        for e in FilteredElementCollector(doc).OfClass(Blend):
+        for e in self._forms(Blend):
             d = self.common(e); d['kind'] = 'Blend'
             try:
                 d['bottom'] = _sketch_js(e.BottomSketch); d['top'] = _sketch_js(e.TopSketch)
@@ -176,7 +188,7 @@ class _Exporter(object):
             except Exception as ex:
                 d['err'] = str(ex)
             forms.append(d)
-        for e in FilteredElementCollector(doc).OfClass(Sweep):
+        for e in self._forms(Sweep):
             d = self.common(e); d['kind'] = 'Sweep'
             try:
                 if e.ProfileSketch is not None:
@@ -208,7 +220,7 @@ class _Exporter(object):
             except Exception:
                 pass
             forms.append(d)
-        for e in FilteredElementCollector(doc).OfClass(SweptBlend):
+        for e in self._forms(SweptBlend):
             d = self.common(e); d['kind'] = 'SweptBlend'
             for nm in ['BottomSketch', 'TopSketch', 'PathSketch']:
                 try:
@@ -284,6 +296,26 @@ class _Exporter(object):
                     return {'kind': k, 'index': i, 'name': nm}
         return None
 
+    def sketch_owner(self):
+        """sketch curve id -> (form id, sketch attribute), so a lock to a sketch line can be rebuilt."""
+        if getattr(self, '_sk_owner', None) is None:
+            m = {}
+            for f in FilteredElementCollector(self.doc).OfClass(GenericForm):
+                for attr in ('Sketch', 'ProfileSketch', 'PathSketch', 'BottomSketch', 'TopSketch'):
+                    try:
+                        sk = getattr(f, attr)
+                    except Exception:
+                        continue
+                    if sk is None:
+                        continue
+                    try:
+                        for i in sk.GetAllElements():
+                            m[eid(i)] = (eid(f.Id), attr)
+                    except Exception:
+                        pass
+            self._sk_owner = m
+        return self._sk_owner
+
     def ref_desc(self, r):
         doc = self.doc
         e = doc.GetElement(r.ElementId)
@@ -300,6 +332,14 @@ class _Exporter(object):
             d['end'] = 0 if stable.endswith('/0') else (1 if stable.endswith('/1') else None)
         elif isinstance(e, CurveElement):
             d['t'] = 'sketch'
+            own = self.sketch_owner().get(eid(e.Id))
+            if own:
+                d['form'], d['sketch_attr'] = own
+            try:
+                d['curve'] = curve_js(e.GeometryCurve)
+            except Exception:
+                pass
+            d['end'] = 0 if stable.endswith('/0') else (1 if stable.endswith('/1') else None)
         elif isinstance(e, FamilyInstance):
             d['t'] = 'inst'
             info = self.inst_ref(e, stable)
@@ -443,6 +483,7 @@ class _Exporter(object):
         self.connectors(data)
         self.dimensions(data)
         self.size_tables(data)
+        data['template_host_forms_skipped'] = self.template_host
         bmin = None; bmax = None
         for e in FilteredElementCollector(self.doc).WhereElementIsNotElementType().ToElements():
             if isinstance(e, GenericForm) or isinstance(e, FamilyInstance):

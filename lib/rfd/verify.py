@@ -2,6 +2,8 @@
 # fingerprint() runs inside a transaction that is always rolled back, so it never changes the family.
 import Autodesk.Revit.DB as DB
 from Autodesk.Revit.DB import *
+from .common import ensure_db_names as _edn
+_edn(globals(), __file__)
 
 MAX_TYPES = 25
 VOL_REL, VOL_ABS = 0.01, 1e-3      # 1 % or 0.001 ft3
@@ -36,8 +38,11 @@ def measure(doc):
     count = 0
     for e in FilteredElementCollector(doc).WhereElementIsNotElementType().ToElements():
         if isinstance(e, GenericForm):
-            if not e.IsSolid or not _visible(e):
+            # an undeletable form is the stand-in host block of a face-based template (never loaded into projects)
+            if not e.IsSolid or not _visible(e) or not DocumentValidation.CanDeleteElement(doc, e.Id):
                 continue
+        elif isinstance(e, GeomCombination):
+            pass        # solids joined or cut by voids: the result lives here, the members return nothing
         elif not isinstance(e, FamilyInstance):
             continue
         sol = []
@@ -50,18 +55,19 @@ def measure(doc):
         count += 1
         for s in sol:
             vol += s.Volume
+            # tight box from the tessellated edges (Solid.GetBoundingBox is loose and differs by version)
             try:
-                bb = s.GetBoundingBox()
-                tr = bb.Transform
-                for p in (bb.Min, bb.Max, XYZ(bb.Min.X, bb.Max.Y, bb.Min.Z), XYZ(bb.Max.X, bb.Min.Y, bb.Max.Z),
-                          XYZ(bb.Min.X, bb.Min.Y, bb.Max.Z), XYZ(bb.Max.X, bb.Max.Y, bb.Min.Z),
-                          XYZ(bb.Min.X, bb.Max.Y, bb.Max.Z), XYZ(bb.Max.X, bb.Min.Y, bb.Min.Z)):
-                    q = tr.OfPoint(p)
-                    if bmin is None:
-                        bmin = [q.X, q.Y, q.Z]; bmax = [q.X, q.Y, q.Z]
-                    else:
-                        bmin = [min(bmin[0], q.X), min(bmin[1], q.Y), min(bmin[2], q.Z)]
-                        bmax = [max(bmax[0], q.X), max(bmax[1], q.Y), max(bmax[2], q.Z)]
+                for ed in s.Edges:
+                    for q in ed.Tessellate():
+                        if bmin is None:
+                            bmin = [q.X, q.Y, q.Z]; bmax = [q.X, q.Y, q.Z]
+                        else:
+                            if q.X < bmin[0]: bmin[0] = q.X
+                            if q.Y < bmin[1]: bmin[1] = q.Y
+                            if q.Z < bmin[2]: bmin[2] = q.Z
+                            if q.X > bmax[0]: bmax[0] = q.X
+                            if q.Y > bmax[1]: bmax[1] = q.Y
+                            if q.Z > bmax[2]: bmax[2] = q.Z
             except Exception:
                 pass
     conns = []
@@ -98,27 +104,45 @@ def measure(doc):
     return {'volume': round(vol, 6), 'solids': count, 'bbox': [bmin, bmax], 'connectors': conns, 'params': params}
 
 
-def fingerprint(doc):
-    """Measure the family in each of its types (up to MAX_TYPES). Changes nothing."""
+def fingerprint(doc, strict=False):
+    """Measure the family in each of its types (up to MAX_TYPES). Each type is measured in its own
+    transaction that is rolled back, so one type that fails to regenerate cannot spoil the next. Changes nothing."""
     fm = doc.FamilyManager
     types = [t for t in fm.Types]
     res = {}
-    t = DB.Transaction(doc, 'RFD measure')
-    t.Start()
-    try:
-        if not types:
+    if not types:
+        t = DB.Transaction(doc, 'RFD measure')
+        t.Start()
+        try:
             doc.Regenerate()
             res['(default)'] = measure(doc)
-        for ft in types[:MAX_TYPES]:
-            name = ft.Name
-            try:
-                fm.CurrentType = ft
-                doc.Regenerate()
-                res[name] = measure(doc)
-            except Exception as ex:
-                res[name] = {'error': str(ex).split('\n')[0]}
-    finally:
-        t.RollBack()
+        finally:
+            t.RollBack()
+    for ft in types[:MAX_TYPES]:
+        name = ft.Name
+        t = DB.Transaction(doc, 'RFD measure')
+        if strict:
+            from . import txn as _txn
+            h = _txn.RollbackOnError()
+            o = t.GetFailureHandlingOptions()
+            o.SetFailuresPreprocessor(h)
+            o.SetClearAfterRollback(True)
+            t.SetFailureHandlingOptions(o)
+        t.Start()
+        try:
+            fm.CurrentType = ft
+            doc.Regenerate()
+            res[name] = measure(doc)
+            if strict:
+                # would Revit accept this type? (a rolled-back transaction never reports it)
+                st = t.Commit()
+                if st != TransactionStatus.Committed:
+                    res[name] = {'error': 'Revit refuses this type: %s' % ('; '.join(h.errors) or st), 'refused': True}
+        except Exception as ex:
+            res[name] = {'error': str(ex).split('\n')[0]}
+        finally:
+            if t.HasStarted() and not t.HasEnded():
+                t.RollBack()
     return {'types': res, 'types_total': len(types)}
 
 
@@ -132,7 +156,7 @@ def _size(bb):
     return [bb[1][i] - bb[0][i] for i in range(3)]
 
 
-def compare(ref, new):
+def compare(ref, new, rename=None):
     """Returns (fails, warns, checked_types). Each message names the type and what differs."""
     fails, warns = [], []
     if not ref or not new:
@@ -141,11 +165,16 @@ def compare(ref, new):
     names_new = list(nt.keys())
     checked = 0
     for i, (name, r) in enumerate(rt.items()):
-        n = nt.get(name)
-        if n is None and len(rt) == len(nt):
-            n = nt[names_new[i]]
+        n = nt.get((rename or {}).get(name, name))
+        if n is None:
+            n = nt.get(name)
+        if n is None and len(rt) == 1 and len(nt) == 1:
+            n = nt[names_new[0]]
         if n is None:
             warns.append('type "%s" not found after rebuild' % name)
+            continue
+        if n.get('refused'):
+            fails.append('type "%s": %s' % (name, n['error']))
             continue
         if 'error' in r or 'error' in n:
             warns.append('type "%s" could not be measured: %s' % (name, r.get('error') or n.get('error')))
@@ -179,13 +208,13 @@ def compare(ref, new):
     return fails, warns, checked
 
 
-def verdict(report, ref, new):
+def verdict(report, ref, new, rename=None):
     """Sets report['verify'] = {result, checked, fails, warns}. Geometry or connector change = FAIL."""
     if not ref:
         report['verify'] = {'result': 'NOT CHECKED', 'checked': 0, 'fails': [],
                             'warns': ['package made by v0.1 - export again with v0.2 or later to check it']}
         return report['verify']
-    fails, warns, checked = compare(ref, new)
+    fails, warns, checked = compare(ref, new, rename)
     if report.get('forms_fail'):
         fails.append('%d form(s) not rebuilt' % len(report['forms_fail']))
     if report.get('nested_ok', 0) < report.get('nested_total', 0):

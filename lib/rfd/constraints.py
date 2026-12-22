@@ -6,6 +6,8 @@ import Autodesk.Revit.DB as DB
 from Autodesk.Revit.DB import *
 from .common import X, mk_curve, eid
 from . import txn
+from .common import ensure_db_names as _edn
+_edn(globals(), __file__)
 
 KINDS_OK = ('rp', 'level', 'refline', 'inst', 'face')
 
@@ -121,7 +123,75 @@ def _try(b, fn):
     return txn.run(b.doc, 'RFD constraint', fn)
 
 
+def _same_curve(a, c, tol=1e-5):
+    try:
+        p0 = X(a['p0']); p1 = X(a['p1'])
+    except Exception:
+        return False
+    if not c.IsBound:
+        return False
+    q0 = c.GetEndPoint(0); q1 = c.GetEndPoint(1)
+    return ((p0.DistanceTo(q0) < tol and p1.DistanceTo(q1) < tol) or
+            (p0.DistanceTo(q1) < tol and p1.DistanceTo(q0) < tol))
+
+
+def _sketch_to_face(b, r):
+    """A lock to a profile sketch line of an extrusion becomes a lock to the side face built from that line:
+    the family editor allows that outside sketch mode (Align + lock on a face), and the profile follows."""
+    fd = b.form_data.get(r.get('form'))
+    c = r.get('curve') or {}
+    if fd is None or fd.get('kind') != 'Extrusion' or r.get('sketch_attr') != 'Sketch' or c.get('type') != 'Line':
+        return None
+    if 'p0' not in c or r.get('end') is not None:
+        return None
+    pl = fd['sketch']['plane']
+    n = X(pl['normal']).Normalize()
+    p0 = X(c['p0']); p1 = X(c['p1'])
+    d = (p1 - p0)
+    if d.GetLength() < 1e-9:
+        return None
+    d = d.Normalize()
+    mid = (p0 + p1).Multiply(0.5) + n.Multiply((fd.get('start', 0.0) + fd.get('end', 0.0)) / 2.0)
+    side = n.CrossProduct(d).Normalize()
+    for nn in (side, side.Negate()):
+        f = b.find_face(mid, nn, [b.form_map[r['form']]], tol=1e-4)
+        if f is not None:
+            return {'t': 'face', 'elem_id': r['form'], 'origin': [mid.X, mid.Y, mid.Z], 'normal': [nn.X, nn.Y, nn.Z]}
+    return None
+
+
+def _convert_sketch_refs(b, dim):
+    """Returns a copy of dim with every sketch reference turned into a face reference, or None."""
+    if b.form_map is None:
+        return None
+    out = dict(dim)
+    refs = []
+    for r in dim['refs']:
+        if r.get('t') == 'sketch':
+            if r.get('form') not in b.form_map:
+                return None
+            fr = _sketch_to_face(b, r)
+            if fr is None:
+                return None
+            refs.append(fr)
+        else:
+            refs.append(r)
+    out['refs'] = refs
+    return out
+
+
+def _record(b, el, labelled, converted=False):
+    try:
+        refs = set()
+        for r in el.References:
+            refs.add(eid(r.ElementId))
+        b.created_constraints.append((eid(el.Id), labelled, refs, converted))
+    except Exception:
+        pass
+
+
 def rebuild(b):
+    b.created_constraints = []
     rep = {'locks_ok': 0, 'dims_ok': 0, 'labels_ok': 0, 'angles_ok': 0, 'sketch_skipped': 0, 'other_skipped': 0, 'failed': []}
     doc = b.doc
     fc = doc.FamilyCreate
@@ -136,12 +206,20 @@ def rebuild(b):
         if d.get('label'):
             order.append(d)
     for dim in order:
+        converted = False
         kinds = []
         for r in dim['refs']:
             kinds.append(r.get('t'))
         if 'sketch' in kinds:
-            rep['sketch_skipped'] += 1
-            continue
+            conv = _convert_sketch_refs(b, dim) if (dim.get('locked') or dim.get('label')) else None
+            if conv is None or kinds.count('sketch') == len(kinds):
+                rep['sketch_skipped'] += 1
+                continue
+            dim = conv
+            converted = True
+            kinds = [r.get('t') for r in dim['refs']]
+            rep.setdefault('sketch_ok', 0)
+            rep['sketch_ok'] += 1
         bad = False
         for k in kinds:
             if k not in KINDS_OK:
@@ -165,6 +243,12 @@ def rebuild(b):
             rep.setdefault('template_skipped', 0)
             rep['template_skipped'] += 1
             continue
+        if b.D.get('template_host_forms_skipped') and any(
+                r.get('t') == 'face' and r.get('elem_id') not in b.form_data for r in dim['refs']):
+            # tied to the face-based template's stand-in host, which the older template brings itself
+            rep.setdefault('template_skipped', 0)
+            rep['template_skipped'] += 1
+            continue
         refs = []
         for r in dim['refs']:
             refs.append(resolve(b, r))
@@ -182,6 +266,7 @@ def rebuild(b):
                     return a
                 res, err = _try(b, mk)
                 if res is not None:
+                    _record(b, res, False, converted)
                     rep['locks_ok'] += 1; done = True
                     break
             elif dim['class'] == 'AngularDimension':
@@ -204,6 +289,7 @@ def rebuild(b):
                     if res is not None:
                         break
                 if res is not None:
+                    _record(b, res, label is not None, converted)
                     rep['angles_ok'] += 1; done = True
                     if label is not None:
                         rep['labels_ok'] += 1
@@ -234,6 +320,7 @@ def rebuild(b):
                     return dm
                 res, err = _try(b, mk)
                 if res is not None:
+                    _record(b, res, label is not None, converted)
                     if dim.get('equal') == 'True':
                         rep.setdefault('eq_not_rebuilt', 0)
                         rep['eq_not_rebuilt'] += 1
@@ -247,3 +334,54 @@ def rebuild(b):
         if not done:
             rep['failed'].append('%s %s: %s' % (dim['class'], dim.get('label') or ('lock' if dim.get('locked') else ''), err))
     return rep
+
+
+def _switch_all(b):
+    """Switch to every type and commit. Returns None, or (type name, failing element ids, error)."""
+    fm = b.fm
+    for ft in list(fm.Types):
+        h = txn.RollbackOnError()
+
+        def fn(ft=ft):
+            fm.CurrentType = ft
+            b.doc.Regenerate()
+            return True
+        res, err = txn.run(b.doc, 'RFD flex test', fn, h)
+        if err:
+            return ft.Name, h.failing, err
+    return None
+
+
+def flex_repair(b, max_steps=40):
+    """A rebuilt lock can over-constrain the family so Revit refuses some types. Remove the locks that
+    take part in the failure (unlabelled first, newest first) until every type switches. Returns notes."""
+    notes = []
+    created = list(getattr(b, 'created_constraints', []))
+    start = b.fm.CurrentType
+    for step in range(max_steps):
+        bad = _switch_all(b)
+        if bad is None:
+            break
+        tname, failing, err = bad
+        cands = []
+        for cid, labelled, refs, conv in reversed(created):
+            if b.doc.GetElement(ElementId(cid)) is None:
+                continue
+            hit = cid in failing or bool(refs & failing)
+            if hit:
+                cands.append((not conv, labelled, cid))
+        if not cands:
+            notes.append('type "%s" cannot be switched to: %s' % (tname, err))
+            break
+        # locks rebuilt from sketch lines first, then other unlabelled locks, labelled dimensions last
+        cands.sort(key=lambda t: (t[0], t[1]))
+        _, labelled, cid = cands[0]
+        res, e2 = txn.run(b.doc, 'RFD remove lock', lambda cid=cid: b.doc.Delete(ElementId(cid)))
+        created = [c for c in created if c[0] != cid]
+        notes.append('removed %s %d: it blocked type "%s"' % ('labelled dimension' if labelled else 'lock', cid, tname))
+    try:
+        if start is not None:
+            txn.run(b.doc, 'RFD restore type', lambda: setattr(b.fm, 'CurrentType', start) or True)
+    except Exception:
+        pass
+    return notes

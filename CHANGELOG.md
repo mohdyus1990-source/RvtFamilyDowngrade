@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.1 - in testing
+
+Found by rebuilding four manufacturer families (BIMobject, Revit 2026 -> 2024).
+
+- **Face-based families:** the template's stand-in host block (8 x 8 x 1 ft, cannot be deleted) is no longer
+  exported. It was rebuilt as real geometry and showed up as a large slab in the host family.
+- **Check measures joined and void-cut geometry** (GeomCombination). Before, a family whose body was cut by a
+  void measured almost zero, so every check failed. Bounding box now taken from the edges (tight, same in
+  every version). Each type is measured in its own transaction.
+- **Type switch test.** After the rebuild every type is switched to and committed. Locks that make Revit refuse
+  a type ("Constraints are not satisfied") are removed and listed in the report; a type that is still refused
+  is a FAIL.
+- **Locks to profile sketch lines** of extrusions are rebuilt as locks to the side face made from that line,
+  so more profiles follow the parameters (Revit 2024 has no sketch editing in family documents).
+- **Mirrored nested families** are mirrored, not rotated.
+- **Extrusions:** very thin end values no longer fail; side-by-side profiles that nearly touch are built as
+  separate extrusions when the older Revit refuses them as one sketch.
+- **Shared parameters** with the same name but different GUIDs no longer fail ("Name is already present").
+- **CPython engine:** names missing after `from Autodesk.Revit.DB import *` (XYZ, Line, ...) are filled in.
+- Types are matched by name, not by order, when comparing.
+
 ## 0.2.0 - in testing
 
 - **Check after rebuild.** Export now measures the family in every type (up to 25): volume, overall size,

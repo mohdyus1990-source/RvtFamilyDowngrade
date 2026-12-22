@@ -36,6 +36,7 @@ class RollbackOnError(IFailuresPreprocessor):
 
     def __init__(self):
         self.errors = []
+        self.failing = set()
 
     def PreprocessFailures(self, fa):
         bad = False
@@ -45,6 +46,11 @@ class RollbackOnError(IFailuresPreprocessor):
             else:
                 bad = True
                 self.errors.append(f.GetDescriptionText())
+                try:
+                    for i in f.GetFailingElementIds():
+                        self.failing.add(eid(i))
+                except Exception:
+                    pass
         if bad:
             return FailureProcessingResult.ProceedWithRollBack
         return FailureProcessingResult.Continue
