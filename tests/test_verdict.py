@@ -27,7 +27,8 @@ def tp(vol=10.0, w=2.0):
             'params': {'Width': w, 'Weight': 12.0}, 'texts': {'Model': 'A1'}}
 def fp():
     return {'schema': 2, 'types_total': 2, 'types': {'A': tp(), 'B': tp(20.0, 4.0)},
-            'param_facts': {'Width': {'instance': False, 'reporting': False, 'formula': None, 'shared': False, 'guid': None, 'builtin': False},
+            'param_facts': {'Model': {'instance': False, 'reporting': False, 'formula': None, 'shared': False, 'guid': None, 'builtin': False},
+                            'Width': {'instance': False, 'reporting': False, 'formula': None, 'shared': False, 'guid': None, 'builtin': False},
                             'Weight': {'instance': False, 'reporting': False, 'formula': 'Width * 6', 'shared': True, 'guid': 'g-1', 'builtin': False}}}
 def report(**kw):
     r = {'forms_ok': 3, 'forms_total': 3, 'forms_fail': [], 'nested_ok': 1, 'nested_total': 1, 'connectors_ok': 1,
@@ -107,7 +108,32 @@ case('rebuilt a different way', 'WARNING', limits=['1 array(s) rebuilt as fixed 
 case('builder warning', 'WARNING', warnings=['units: x'])
 case('fail beats not-checked', 'FAIL', ref=mod(lambda f: f.update(schema=1)), forms_fail=['x'])
 
+# ---- Codex review, 22 Dec: four gaps
+def elec(f):
+    for t in f['types'].values():
+        t['connectors'][0].update(domain='DomainElectrical'); t['connectors'][0].pop('flow')
+case('connector flow unreadable in original', 'NOT CHECKED', ref=mod(lambda f: f['types']['A']['connectors'][0].pop('flow')))
+case('connector position unreadable in original', 'NOT CHECKED', ref=mod(lambda f: f['types']['A']['connectors'][0].pop('origin')))
+case('connector position unreadable after rebuild', 'FAIL', new=mod(lambda f: f['types']['A']['connectors'][0].pop('origin')))
+case('connector flow unreadable after rebuild', 'FAIL', new=mod(lambda f: f['types']['A']['connectors'][0].pop('flow')))
+case('electrical connector has no flow: fine', 'PASS', ref=mod(elec), new=mod(elec))
+case('driving value missing, parameter exists', 'FAIL', new=mod(lambda f: f['types']['A']['params'].pop('Width')))
+case('non-driving value missing', 'WARNING', new=mod(lambda f: f['types']['A']['params'].pop('Weight')))
+case('text value missing', 'WARNING', new=mod(lambda f: f['types']['A']['texts'].pop('Model')))
+case('value missing, facts unreadable', 'NOT CHECKED', new=mod(lambda f: (f['types']['A']['params'].pop('Width'), f.update(param_facts=None))))
+one = lambda nm: {'schema': 2, 'types_total': 1, 'types': {nm: tp()}, 'param_facts': fp()['param_facts']}
+case('single type, wrong name', 'FAIL', ref=one('A'), new=one('Zzz'), expected={'types': 1, 'connectors': 1, 'nested': 1})
+case('source without named type', 'PASS', ref=one('(default)'), new=one('Tank'), expected={'types': 1, 'connectors': 1, 'nested': 1})
+
 bad = 0
+r = report(forms_fail=['Extrusion 1: x'])
+got = verify.not_checked(r, 'The check itself stopped with an error: boom')['result']
+bad += got != 'FAIL'
+print('%-4s %-44s want FAIL        got %s' % ('ok' if got == 'FAIL' else 'BAD', 'check crashed after a recorded failure', got))
+r = report()
+got = verify.not_checked(r, 'boom')['result']
+bad += got != 'NOT CHECKED'
+print('%-4s %-44s want NOT CHECKED got %s' % ('ok' if got == 'NOT CHECKED' else 'BAD', 'check crashed, nothing recorded', got))
 for name, want, ref, new, rep in CASES:
     if rep.get('constraints') is None:
         rep.pop('constraints')
@@ -124,5 +150,5 @@ print('overall() %s' % ('ok' if all(g == w for g, w in tests) else 'BAD'))
 rep = report(limits=['x']); verify.verdict(rep, fp(), fp())
 s = {'root': 'Tank', 'source_revit': '2026', 'target_revit': '2024', 'result': 'WARNING', 'families': {'Tank': rep}}
 print('\n'.join(verify.summary_lines(s)))
-print('\n%d cases, %d wrong' % (len(CASES) + len(tests), bad))
+print('\n%d cases, %d wrong' % (len(CASES) + len(tests) + 2, bad))
 sys.exit(1 if bad else 0)

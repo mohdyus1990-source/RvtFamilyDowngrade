@@ -287,7 +287,8 @@ def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None):
         n = nt.get((rename or {}).get(name, name))
         if n is None:
             n = nt.get(name)
-        if n is None and len(rt) == 1 and len(nt) == 1:
+        if n is None and name == '(default)' and len(rt) == 1 and len(nt) == 1:
+            # the source had no named type at all; the rebuild always makes exactly one
             n = nt[names_new[0]]
         if n is None:
             _issue(issues, 'FAIL', 'Type "%s" is missing in the rebuilt family.' % shown, A_GEOM)
@@ -331,13 +332,23 @@ def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None):
                 for k in ('radius', 'width', 'height'):
                     if a.get(k) and a[k] > 0 and (k not in b or not _close(a[k], b[k], PAR_REL, 1e-4)):
                         _issue(issues, 'FAIL', 'Type "%s": %s %s changed from %.4f to %s ft.' % (shown, at, k, a[k], b.get(k)), A_CONN); bad = True
-                if 'origin' in a and 'origin' in b and not _vec_close(a['origin'], b['origin'], 0.002):
+                if 'origin' not in a:
+                    not_checked.append('Type "%s": a connector position could not be read from the original.' % shown); bad = True
+                elif 'origin' not in b:
+                    _issue(issues, 'FAIL', 'Type "%s": %s position cannot be read after the rebuild.' % (shown, at), A_CONN); bad = True
+                elif not _vec_close(a['origin'], b['origin'], 0.002):
                     _issue(issues, 'FAIL', 'Type "%s": %s moved to %s.' % (shown, at, b['origin']), A_CONN); bad = True
                 for k, word in (('normal', 'points in a different direction'), ('shape', 'changed shape'),
                                 ('system', 'changed system classification'), ('flow', 'changed flow direction')):
                     if k not in a:
-                        if not old_schema and k != 'flow':
+                        # flow direction exists only on pipe and duct connectors
+                        if k == 'flow' and a.get('domain') not in ('DomainPiping', 'DomainHvac'):
+                            if 'flow' in b:
+                                _issue(issues, 'FAIL', 'Type "%s": %s has a flow direction the original does not.' % (shown, at), A_CONN); bad = True
+                            continue
+                        if not old_schema:
                             not_checked.append('Type "%s": %s %s could not be read from the original.' % (shown, at, k))
+                        bad = True      # an unread property is never counted as a verified connector
                         continue
                     if k not in b:
                         _issue(issues, 'FAIL', 'Type "%s": %s %s is missing after the rebuild.' % (shown, at, k), A_CONN); bad = True
@@ -369,9 +380,17 @@ def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None):
                     if not _vec_close(a['bz'], b['bz'], 0.002) or not _vec_close(a['bx'], b['bx'], 0.002) or a['mirrored'] != b['mirrored']:
                         _issue(issues, 'FAIL', 'Type "%s": %s is rotated or mirrored differently.' % (shown, who), A_GEOM)
         # ---- parameter values
+        nfacts = new.get('param_facts')
         for p, v in r.get('params', {}).items():
             if p not in n.get('params', {}):
-                continue        # reported once, below, as a missing parameter
+                if nfacts is None:
+                    not_checked.append('Type "%s": value of "%s" could not be read after the rebuild.' % (shown, p))
+                elif p in nfacts:
+                    # the parameter exists but has no value in this type (a missing parameter is reported below)
+                    sev = 'FAIL' if p in driving else 'WARNING'
+                    _issue(issues, sev, 'Type "%s": parameter "%s" has no value, the original is %s.' % (shown, p, round(v, 5)),
+                           A_PARAM if sev == 'FAIL' else A_REVIEW)
+                continue
             w = n['params'][p]
             if not _close(float(v), float(w), PAR_REL, PAR_ABS):
                 sev = 'FAIL' if p in driving else 'WARNING'
@@ -380,7 +399,10 @@ def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None):
                        A_PARAM if sev == 'FAIL' else A_REVIEW)
         for p, v in (r.get('texts') or {}).items():
             w = (n.get('texts') or {}).get(p)
-            if w is not None and (v or '') != (w or ''):
+            if w is None:
+                if (v or '') and (nfacts is None or p in nfacts):
+                    _issue(issues, 'WARNING', 'Type "%s": text parameter "%s" has no value, the original is "%s".' % (shown, p, v), A_REVIEW)
+            elif (v or '') != (w or ''):
                 _issue(issues, 'WARNING', 'Type "%s": text parameter "%s" differs.' % (shown, p), A_REVIEW)
     # ---- parameters as such (once per family)
     rf, nf = ref.get('param_facts'), new.get('param_facts')
@@ -416,19 +438,20 @@ def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None):
 
 
 def not_checked(report, reason):
-    report['verify'] = {'result': 'NOT CHECKED', 'checked': 0, 'types_expected': (report.get('expected') or {}).get('types', 0),
-                        'connectors_checked': 0, 'connectors_expected': (report.get('expected') or {}).get('connectors', 0),
-                        'issues': [], 'not_checked': [reason], 'never_checked': NEVER_CHECKED, 'fails': [], 'warns': [reason]}
-    return report['verify']
+    """The measurements are unavailable. Failures already recorded while rebuilding still count: the result
+    is FAIL when there are any, otherwise NOT CHECKED."""
+    return verdict(report, None, None, note=reason)
 
 
-def verdict(report, ref, new, rename=None):
+def verdict(report, ref, new, rename=None, note=None):
     """Sets report['verify']. FAIL = a critical difference. NOT CHECKED = something could not be verified
     (never PASS when no type was tested). WARNING = rebuilt, review needed. PASS = every supported check ran clean."""
     exp = report.get('expected') or {}
     issues, nc = [], []
     checked = conn_checked = 0
-    if not ref or not ref.get('types'):
+    if note:
+        nc.append(note)
+    elif not ref or not ref.get('types'):
         nc.append('No measurements of the original in this package (exported by v0.1). ' + A_EXPORT)
     elif not new or not new.get('types'):
         nc.append('The rebuilt family could not be measured.')

@@ -4,7 +4,7 @@
 
 | Test | Where | Result |
 |---|---|---|
-| `python tests/test_verdict.py` - 50 planted defects + 7 overall-result cases | Offline, no Revit | 57 of 57 correct |
+| `python tests/test_verdict.py` - 63 planted defects + 7 overall-result cases | Offline, no Revit | 70 of 70 correct |
 | `py_compile` on every module | Offline | OK |
 
 Planted defects and the severity each one got are printed by the test (wrong or missing connector, connector
@@ -22,3 +22,12 @@ no types tested).
 - No real fixture families with planted defects (only the logic was tested with made-up measurements).
 - Revit 2023 target: never tested by this project. Revit 2024 target: tested up to 0.2.1 only.
 - Flex test, connection test and the result window do not exist yet. No screenshots.
+
+## Review fixes (Codex, 22 Dec)
+
+| Gap | Fix | Tests |
+|---|---|---|
+| Unreadable connector flow or position escaped the verdict | Unread in the original = NOT CHECKED; unread after the rebuild = FAIL; such a connector is not counted as verified. Flow is expected only on pipe and duct connectors. | 5 |
+| Missing value for an existing parameter skipped silently | FAIL for a driving parameter, WARNING otherwise (also text values); NOT CHECKED if parameters could not be read | 4 |
+| A single wrongly named type accepted by fallback | Fallback removed, except for a source family with no named type | 2 |
+| A crashed check hid recorded rebuild failures behind NOT CHECKED | Recorded failures are always applied: FAIL wins | 2 |
