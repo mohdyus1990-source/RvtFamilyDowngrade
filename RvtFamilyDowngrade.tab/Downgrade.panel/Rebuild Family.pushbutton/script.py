@@ -43,9 +43,11 @@ def main():
         master = results[0]['master']
         if master and os.path.exists(master):
             __revit__.OpenAndActivateDocument(master)
-        txt = package.text_report(results[0])
-        short = txt if len(txt) < 3500 else txt[:3500] + '\n...\n(full report: RFD_report.txt next to the master)'
-        ui.alert(TITLE + ' done', short)
+        from rfd import verify
+        lines = verify.summary_lines(results[0])
+        lines.append('')
+        lines.append('Full technical report: RFD_report.txt next to the rebuilt family.')
+        ui.alert(TITLE + ' - ' + results[0].get('result', 'NOT CHECKED'), '\n'.join(lines))
         return
     lines = ['Rebuilt %d famil%s:' % (len(results), 'y' if len(results) == 1 else 'ies')]
     for s in results:

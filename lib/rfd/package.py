@@ -21,7 +21,7 @@ def _load_children(doc, D, docs, report):
     for n in need:
         child = docs.get(n)
         if child is None:
-            report['warnings'].append('nested family %s was not rebuilt' % n)
+            report['nested_fail'].append('%s: nested family was not rebuilt' % n)
             continue
         stem = _stem(child.Title)
         before = set()
@@ -65,6 +65,10 @@ def build_family(app, D, pkg_dir, docs, target_doc=None, tweaks=None):
         b.set_formulas()
         for m in constraints.flex_repair(b):
             b.report['limits' if m.startswith('removed') else 'warnings'].append(m)
+        b.report['flex'] = b.flex
+        b.report['driving_params'] = verify.driving_params(D)
+        b.report['expected'] = {'types': len(D.get('types') or []) or 1, 'connectors': len(D['connectors']),
+                                'nested': len(D['nested_instances'])}
     except Exception:
         if target_doc is None:
             try:
@@ -79,8 +83,7 @@ def _check(report, ref, doc, rename=None):
     try:
         verify.verdict(report, ref, verify.fingerprint(doc, strict=True), rename)
     except Exception as ex:
-        report['verify'] = {'result': 'NOT CHECKED', 'checked': 0, 'fails': [],
-                            'warns': ['check failed: %s' % str(ex).split('\n')[0]]}
+        verify.not_checked(report, 'The check itself stopped with an error: %s' % str(ex).split('\n')[0])
 
 
 def _needs_work_plane(manifest, pkg_dir):
@@ -107,6 +110,12 @@ def rebuild_package(app, pkg_dir, out_dir=None, save=True, progress=None):
         if parent.endswith('_unzipped'):
             parent = os.path.dirname(parent)
         out_dir = os.path.join(parent, '%s_R%s' % (safe_name(manifest['root']), app.VersionNumber))
+    if save and os.path.isdir(out_dir) and os.listdir(out_dir):
+        # never overwrite an earlier rebuild: <name>_R2024, then <name>_R2024 (2), (3) ...
+        k = 2
+        while os.path.exists('%s (%d)' % (out_dir, k)):
+            k += 1
+        out_dir = '%s (%d)' % (out_dir, k)
     nested_dir = os.path.join(out_dir, 'Nested')
     if save:
         for d in (out_dir, nested_dir):
@@ -147,7 +156,7 @@ def rebuild_package(app, pkg_dir, out_dir=None, save=True, progress=None):
                 path = os.path.join(out_dir if name == root else nested_dir, safe_name(name) + '.rfa')
                 paths[name] = path
                 opt = SaveAsOptions()
-                opt.OverwriteExistingFile = True
+                opt.OverwriteExistingFile = False      # out_dir is always new (see below): never replace a file
                 b.doc.SaveAs(path, opt)
                 if name == root:
                     master_path = path
@@ -171,20 +180,17 @@ def rebuild_package(app, pkg_dir, out_dir=None, save=True, progress=None):
                 d = app.OpenDocumentFile(paths[name])
                 _check(reports[name], refs.get(name), d, renames.get(name))
             except Exception as ex:
-                reports[name]['verify'] = {'result': 'NOT CHECKED', 'checked': 0, 'fails': [],
-                                           'warns': ['check failed: %s' % str(ex).split('\n')[0]]}
+                verify.not_checked(reports[name], 'The saved family could not be opened for checking: %s' % str(ex).split('\n')[0])
             finally:
                 if d is not None:
                     try:
                         d.Close(False)
                     except Exception:
                         pass
-    rank = {'PASS': 0, 'NOT CHECKED': 1, 'WARN': 2, 'FAIL': 3}
-    overall = 'PASS'
-    for r in reports.values():
-        v = r.get('verify', {}).get('result', 'NOT CHECKED')
-        if rank[v] > rank[overall]:
-            overall = v
+    results = []
+    for name in order:
+        results.append(reports.get(name, {}).get('verify', {}).get('result', 'NOT CHECKED'))
+    overall = verify.overall(results)
     summary = {'tool': 'RvtFamilyDowngrade', 'result': overall, 'tool_version': VERSION, 'target_revit': app.VersionNumber,
                'source_revit': manifest.get('source_revit'), 'root': root, 'master': master_path,
                'built': datetime.datetime.now().isoformat(timespec='seconds'), 'families': reports}
@@ -197,17 +203,19 @@ def rebuild_package(app, pkg_dir, out_dir=None, save=True, progress=None):
 
 
 def text_report(summary):
+    """Technical report. The simple summary for the user is made by verify.summary_lines()."""
     L = []
     L.append('RvtFamilyDowngrade %s  -  %s  (Revit %s -> %s)' % (summary['tool_version'], summary['root'],
                                                                 summary['source_revit'], summary['target_revit']))
     L.append('Master: %s' % summary.get('master'))
     L.append('')
-    L.append('RESULT: %s' % summary.get('result', 'NOT CHECKED'))
+    res = summary.get('result', 'NOT CHECKED')
+    L.append('RESULT: %s - %s' % (res, verify.WORDING.get(res, '')))
     for name, r in summary['families'].items():
         v = r.get('verify', {})
-        L.append('  [%s] %s  (%d type(s) compared with the original)' % (v.get('result', 'NOT CHECKED'), name, v.get('checked', 0)))
-    L.append('  PASS = same size, volume and connectors in every type checked. WARN = matches, but read the notes.')
-    L.append('  FAIL = geometry or connectors differ: do not use this family until you have fixed it.')
+        L.append('  [%s] %s  (types checked %d of %d, connectors checked %d of %d)' % (
+            v.get('result', 'NOT CHECKED'), name, v.get('checked', 0), v.get('types_expected', 0),
+            v.get('connectors_checked', 0), v.get('connectors_expected', 0)))
     L.append('')
     for name, r in summary['families'].items():
         c = r.get('constraints', {})
@@ -219,10 +227,11 @@ def text_report(summary):
             c.get('locks_ok', 0), c.get('dims_ok', 0), c.get('labels_ok', 0), c.get('angles_ok', 0),
             c.get('sketch_ok', 0), c.get('sketch_skipped', 0)))
         v = r.get('verify', {})
-        for m in v.get('fails', []):
-            L.append('  [FAIL] %s' % m)
-        for m in v.get('warns', []):
-            L.append('  [WARN] %s' % m)
+        for i in v.get('issues', []):
+            L.append('  [%s] %s' % (i['severity'], i['what']))
+            L.append('         -> %s' % i['action'])
+        for m in v.get('not_checked', []):
+            L.append('  [NOT CHECKED] %s' % m)
         for k in ('forms_fail', 'formulas_fail', 'limits', 'export_warnings', 'warnings', 'deleted_on_commit'):
             for m in r.get(k, []):
                 L.append('  [%s] %s' % (k, m))

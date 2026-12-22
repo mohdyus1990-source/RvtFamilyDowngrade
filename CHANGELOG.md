@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.2 - Verified Downgrade (branch `v0.2.2`, not released, not yet run in Revit)
+
+- Result is now PASS, WARNING, FAIL or NOT CHECKED. Nothing tested is never PASS.
+- FAIL for: missing type, type Revit refuses, changed or shifted geometry, form not rebuilt, element deleted by
+  Revit, any connector difference (count, size, position, direction, shape, system, flow), missing parameter,
+  changed shared GUID, lost formula, lost parameter link, lost or removed driving dimension, wrong or moved
+  nested family or type.
+- NOT CHECKED for: old packages, types that could not be measured at export, more than 25 types, properties an
+  older package does not hold.
+- Every issue has a severity and a plain-English action. Each result lists what this version never checks.
+- Nested types are no longer swapped quietly; connector and instance value errors are no longer swallowed.
+- A rebuild never overwrites an earlier one (new folder `(2)`, `(3)`...).
+- Known limitations of 0.2.1 all still apply.
+
 ## 0.2.1 - in testing
 
 Found by rebuilding four manufacturer families (BIMobject, Revit 2026 -> 2024).

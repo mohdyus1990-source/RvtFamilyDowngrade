@@ -185,14 +185,23 @@ def _record(b, el, labelled, converted=False):
         refs = set()
         for r in el.References:
             refs.add(eid(r.ElementId))
-        b.created_constraints.append((eid(el.Id), labelled, refs, converted))
+        name = None
+        if labelled:
+            try:
+                name = el.FamilyLabel.Definition.Name
+            except Exception:
+                name = '?'
+        b.created_constraints.append((eid(el.Id), name if labelled else False, refs, converted))
     except Exception:
         pass
 
 
 def rebuild(b):
     b.created_constraints = []
-    rep = {'locks_ok': 0, 'dims_ok': 0, 'labels_ok': 0, 'angles_ok': 0, 'sketch_skipped': 0, 'other_skipped': 0, 'failed': []}
+    rep = {'locks_ok': 0, 'dims_ok': 0, 'labels_ok': 0, 'angles_ok': 0, 'sketch_skipped': 0, 'other_skipped': 0, 'failed': [],
+           # driving_lost: labelled dimensions (a parameter drove the geometry) that were not rebuilt -> FAIL
+           # locks_lost: locked, unlabelled constraints that were not rebuilt -> WARNING
+           'driving_lost': [], 'locks_lost': 0}
     doc = b.doc
     fc = doc.FamilyCreate
     fm = b.fm
@@ -214,6 +223,10 @@ def rebuild(b):
             conv = _convert_sketch_refs(b, dim) if (dim.get('locked') or dim.get('label')) else None
             if conv is None or kinds.count('sketch') == len(kinds):
                 rep['sketch_skipped'] += 1
+                if dim.get('label'):
+                    rep['driving_lost'].append('%s (dimension inside a sketch)' % dim['label'])
+                elif dim.get('locked'):
+                    rep['locks_lost'] += 1
                 continue
             dim = conv
             converted = True
@@ -226,6 +239,10 @@ def rebuild(b):
                 bad = True
         if bad or len(kinds) < 2:
             rep['other_skipped'] += 1
+            if dim.get('label'):
+                rep['driving_lost'].append('%s (reference kind not supported: %s)' % (dim['label'], kinds))
+            elif dim.get('locked'):
+                rep['locks_lost'] += 1
             continue
         same_form = kinds.count('face') == len(kinds)
         if same_form and not dim.get('label') and not dim.get('locked'):
@@ -254,6 +271,10 @@ def rebuild(b):
             refs.append(resolve(b, r))
         if None in refs:
             rep['failed'].append('%s %s: reference not found (%s)' % (dim['class'], dim.get('label') or 'lock', kinds))
+            if dim.get('label'):
+                rep['driving_lost'].append('%s (reference not found)' % dim['label'])
+            else:
+                rep['locks_lost'] += 1
             continue
         label = fm.get_Parameter(dim['label']) if dim.get('label') else None
         err = 'no view'
@@ -333,6 +354,10 @@ def rebuild(b):
                 break
         if not done:
             rep['failed'].append('%s %s: %s' % (dim['class'], dim.get('label') or ('lock' if dim.get('locked') else ''), err))
+            if dim.get('label'):
+                rep['driving_lost'].append('%s (%s)' % (dim['label'], err))
+            else:
+                rep['locks_lost'] += 1
     return rep
 
 
@@ -356,11 +381,15 @@ def flex_repair(b, max_steps=40):
     """A rebuilt lock can over-constrain the family so Revit refuses some types. Remove the locks that
     take part in the failure (unlabelled first, newest first) until every type switches. Returns notes."""
     notes = []
+    b.flex = {'driving_removed': [], 'locks_removed': 0, 'types_refused': [], 'remove_failed': []}
     created = list(getattr(b, 'created_constraints', []))
     start = b.fm.CurrentType
-    for step in range(max_steps):
+    for step in range(max_steps + 1):
         bad = _switch_all(b)
         if bad is None:
+            break
+        if step == max_steps:
+            b.flex['types_refused'].append('%s: still refused after %d repairs' % (bad[0], max_steps))
             break
         tname, failing, err = bad
         cands = []
@@ -372,16 +401,22 @@ def flex_repair(b, max_steps=40):
                 cands.append((not conv, labelled, cid))
         if not cands:
             notes.append('type "%s" cannot be switched to: %s' % (tname, err))
+            b.flex['types_refused'].append('%s: %s' % (tname, err))
             break
         # locks rebuilt from sketch lines first, then other unlabelled locks, labelled dimensions last
         cands.sort(key=lambda t: (t[0], t[1]))
         _, labelled, cid = cands[0]
         res, e2 = txn.run(b.doc, 'RFD remove lock', lambda cid=cid: b.doc.Delete(ElementId(cid)))
         created = [c for c in created if c[0] != cid]
+        if e2:
+            b.flex['remove_failed'].append('%d: %s' % (cid, e2))
+        elif labelled:
+            b.flex['driving_removed'].append('%s (it blocked type "%s")' % (labelled, tname))
+        else:
+            b.flex['locks_removed'] += 1
         notes.append('removed %s %d: it blocked type "%s"' % ('labelled dimension' if labelled else 'lock', cid, tname))
-    try:
-        if start is not None:
-            txn.run(b.doc, 'RFD restore type', lambda: setattr(b.fm, 'CurrentType', start) or True)
-    except Exception:
-        pass
+    if start is not None:
+        res, e3 = txn.run(b.doc, 'RFD restore type', lambda: setattr(b.fm, 'CurrentType', start) or True)
+        if e3:
+            notes.append('could not switch back to the starting type: %s' % e3)
     return notes

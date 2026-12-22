@@ -104,7 +104,10 @@ class Builder(object):
         self.report = {'family': data.get('family_name'), 'template': template, 'forms_ok': 0, 'forms_total': len(data['forms']),
                        'forms_fail': [], 'params_added': 0, 'formulas_fail': [], 'nested_ok': 0,
                        'nested_total': len(data['nested_instances']), 'connectors_ok': 0,
-                       'connectors_total': len(data['connectors']), 'warnings': [], 'limits': []}
+                       'connectors_total': len(data['connectors']), 'warnings': [], 'limits': [],
+                       # critical losses, each one makes the check FAIL (never hidden in 'warnings')
+                       'params_fail': [], 'assoc_fail': [], 'nested_fail': [], 'nested_type_subst': [],
+                       'connectors_fail': [], 'values_fail': []}
 
     def warn(self, m):
         self.report['warnings'].append(m)
@@ -238,7 +241,7 @@ class Builder(object):
                         fp = fm.AddParameter(pd['name'], find_group(pd['group']), find_spec(pd['spec']), pd['instance'])
                     self.report['params_added'] += 1
                 except Exception as ex:
-                    self.warn('param %s: %s' % (pd['name'], ex))
+                    self.report['params_fail'].append('%s: %s' % (pd['name'], str(ex).split('\n')[0]))
                     continue
             if pd['formula']:
                 self.formulas.append((fp, pd['formula']))
@@ -252,7 +255,7 @@ class Builder(object):
                 try:
                     self._set_value(fp, pd['values'].get(src))
                 except Exception as ex:
-                    self.warn('value %s/%s: %s' % (tnames[i], pd['name'], ex))
+                    self.report['values_fail'].append('%s / %s: %s' % (tnames[i], pd['name'], str(ex).split('\n')[0]))
         cur = self.D.get('current_type')
         if cur is not None and cur in self.D['types']:
             fm.CurrentType = have[tnames[self.D['types'].index(cur)]]
@@ -464,14 +467,14 @@ class Builder(object):
             if ep is None:
                 ep = el.LookupParameter(a['elem_param'])
             if fp is None or ep is None:
-                self.warn('link %s -> %s: parameter missing' % (a['elem_param'], a['family_param']))
+                self.report['assoc_fail'].append('%s -> %s: parameter missing' % (a['elem_param'], a['family_param']))
                 continue
             try:
                 self.fm.AssociateElementParameterToFamilyParameter(ep, fp)
             except Exception as ex:
                 if self._link_other_size(el, a, fp):
                     continue
-                self.warn('link %s -> %s: %s' % (a['elem_param'], a['family_param'], str(ex).split('\n')[0]))
+                self.report['assoc_fail'].append('%s -> %s: %s' % (a['elem_param'], a['family_param'], str(ex).split('\n')[0]))
 
     def _link_other_size(self, el, a, fp):
         """Some Revit versions show a pipe connector by Diameter, others by Radius. When the original link
@@ -751,10 +754,21 @@ class Builder(object):
         if fam is None:
             return None
         sym = None
+        first = None
+        want = nd.get('type')
+        alt = fname if not (want or '').strip() else want     # a blank type name is rebuilt under the family name
         for sid in fam.GetFamilySymbolIds():
             s = self.doc.GetElement(sid)
-            if sym is None or s.Name == nd['type']:
+            if first is None:
+                first = s
+            if s.Name == want or s.Name == alt:
                 sym = s
+        if sym is None:
+            # never swap in another type quietly: the instance would look right and be the wrong product
+            sym = first
+            if sym is None:
+                return None
+            self.report['nested_type_subst'].append('%s: type "%s" not found, "%s" used' % (fname, want, sym.Name))
         if not sym.IsActive:
             sym.Activate()
         return sym
@@ -831,8 +845,8 @@ class Builder(object):
             if p is not None and not p.IsReadOnly:
                 try:
                     p.Set(v)
-                except Exception:
-                    pass
+                except Exception as ex:
+                    self.warn('%s: instance value %s not set: %s' % (nd['family'], k, str(ex).split('\n')[0]))
         doc.Regenerate()
         d = fi.GetTransform().Origin - o
         if d.GetLength() > 1e-6:
@@ -865,7 +879,7 @@ class Builder(object):
         for nd in self.D['nested_instances']:
             sym = self._sym(nd)
             if sym is None:
-                self.warn('nested family %s not loaded' % (nd.get('variant_family') or nd['family']))
+                self.report['nested_fail'].append('%s: family not loaded' % (nd.get('variant_family') or nd['family']))
                 continue
             st = DB.SubTransaction(self.doc); st.Start()
             try:
@@ -878,7 +892,7 @@ class Builder(object):
                 self.report['nested_ok'] += 1
             except Exception as ex:
                 st.RollBack()
-                self.warn('place %s: %s' % (nd['family'], str(ex).split('\n')[0]))
+                self.report['nested_fail'].append('%s: %s' % (nd['family'], str(ex).split('\n')[0]))
 
     # ---------- connectors ----------
     def build_connectors(self):
@@ -919,25 +933,25 @@ class Builder(object):
                 elif cd['domain'] == 'DomainCableTrayConduit':
                     ce = ConnectorElement.CreateConduitConnector(doc, ref)
                 else:
-                    self.warn('connector domain %s not supported' % cd['domain'])
+                    self.report['connectors_fail'].append('connector domain %s not supported' % cd['domain'])
                     continue
             except Exception as ex:
-                self.warn('connector: %s' % str(ex).split('\n')[0])
+                self.report['connectors_fail'].append('connector at %s: %s' % ([round(v, 3) for v in cd['origin']], str(ex).split('\n')[0]))
                 continue
             dv = origin - ce.Origin
             if dv.GetLength() > 1e-6:
                 try:
                     ElementTransformUtils.MoveElement(doc, ce.Id, dv)
-                except Exception:
-                    pass
+                except Exception as ex:
+                    self.warn('connector could not be moved to its original position: %s' % str(ex).split('\n')[0])
             for nm, bip in (('radius', 'CONNECTOR_RADIUS'), ('width', 'CONNECTOR_WIDTH'), ('height', 'CONNECTOR_HEIGHT')):
                 if cd.get(nm):
                     p = ce.get_Parameter(getattr(BuiltInParameter, bip))
                     if p is not None and not p.IsReadOnly:
                         try:
                             p.Set(cd[nm])
-                        except Exception:
-                            pass
+                        except Exception as ex:
+                            self.warn('connector %s not set: %s' % (nm, str(ex).split('\n')[0]))
             for k, v in cd['params'].items():
                 p = ce.LookupParameter(k)
                 if p is None or p.IsReadOnly:
@@ -949,7 +963,7 @@ class Builder(object):
                         p.Set(v)
                     elif p.StorageType == StorageType.String and v:
                         p.Set(v)
-                except Exception:
-                    pass
+                except Exception as ex:
+                    self.warn('connector parameter %s not set: %s' % (k, str(ex).split('\n')[0]))
             self.associate(ce, cd['assoc'])
             self.report['connectors_ok'] += 1

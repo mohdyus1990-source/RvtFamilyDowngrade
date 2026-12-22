@@ -1,0 +1,128 @@
+"""Offline tests of the verdict logic (no Revit needed): each deliberately introduced defect must get the
+right severity, and nothing untested may come out as PASS.  Run:  python tests/test_verdict.py
+These do NOT prove the measurements themselves - those need Revit (see TEST_REPORT.md)."""
+import sys, os, types, copy
+
+class _Any(types.ModuleType):
+    __all__ = []
+    def __getattr__(self, n):
+        if n.startswith('__'):
+            raise AttributeError(n)
+        return type(n, (object,), {})
+_mods = {}
+for m in ('Autodesk', 'Autodesk.Revit', 'Autodesk.Revit.DB'):
+    _mods[m] = sys.modules[m] = _Any(m)
+    _mods[m].__path__ = []
+_mods['Autodesk'].Revit = _mods['Autodesk.Revit']
+_mods['Autodesk.Revit'].DB = _mods['Autodesk.Revit.DB']
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'lib'))
+from rfd import verify
+
+def conn(o=(1, 0, 0)):
+    return {'domain': 'DomainPiping', 'radius': 0.25, 'origin': list(o), 'normal': [1, 0, 0], 'shape': 'Round',
+            'system': 'Global', 'flow': 0}
+def tp(vol=10.0, w=2.0):
+    return {'volume': vol, 'solids': 1, 'bbox': [[0, 0, 0], [w, 1, 5]], 'connectors': [conn()],
+            'nested': [{'family': 'Flange', 'type': 'Std', 'mirrored': False, 'origin': [1, 0, 0], 'bx': [1, 0, 0], 'bz': [0, 0, 1]}],
+            'params': {'Width': w, 'Weight': 12.0}, 'texts': {'Model': 'A1'}}
+def fp():
+    return {'schema': 2, 'types_total': 2, 'types': {'A': tp(), 'B': tp(20.0, 4.0)},
+            'param_facts': {'Width': {'instance': False, 'reporting': False, 'formula': None, 'shared': False, 'guid': None, 'builtin': False},
+                            'Weight': {'instance': False, 'reporting': False, 'formula': 'Width * 6', 'shared': True, 'guid': 'g-1', 'builtin': False}}}
+def report(**kw):
+    r = {'forms_ok': 3, 'forms_total': 3, 'forms_fail': [], 'nested_ok': 1, 'nested_total': 1, 'connectors_ok': 1,
+         'connectors_total': 1, 'warnings': [], 'limits': [], 'formulas_fail': [], 'params_fail': [], 'assoc_fail': [],
+         'nested_fail': [], 'nested_type_subst': [], 'connectors_fail': [], 'values_fail': [],
+         'constraints': {'driving_lost': [], 'locks_lost': 0, 'sketch_skipped': 0, 'failed': []},
+         'flex': {'driving_removed': [], 'locks_removed': 0, 'types_refused': [], 'remove_failed': []},
+         'driving_params': ['Width'], 'expected': {'types': 2, 'connectors': 1, 'nested': 1}}
+    for k, v in kw.items():
+        if k in ('constraints', 'flex') and v is not None:
+            r[k].update(v)
+        else:
+            r[k] = v
+    return r
+
+CASES = []
+def case(name, want, ref=None, new=None, **rep):
+    CASES.append((name, want, fp() if ref is None else ref, fp() if new is None else new, report(**rep)))
+def mod(fn):
+    f = fp(); fn(f); return f
+
+case('identical', 'PASS')
+# ---- never a false PASS
+case('legacy package, no measurements', 'NOT CHECKED', ref=False)
+case('no types measured', 'NOT CHECKED', ref={'schema': 2, 'types': {}, 'types_total': 0})
+case('rebuilt family not measured', 'NOT CHECKED', new={'types': {}})
+case('v0.2.1 package (old schema)', 'NOT CHECKED', ref=mod(lambda f: f.update(schema=1)))
+case('source type unmeasured', 'NOT CHECKED', ref=mod(lambda f: f['types'].update(B={'error': 'x'})))
+case('more types than tested', 'NOT CHECKED', ref=mod(lambda f: f.update(types_total=40)), new=mod(lambda f: f.update(types_total=40)))
+case('constraints never ran', 'NOT CHECKED', constraints=None)
+# ---- geometry
+case('type missing', 'FAIL', new=mod(lambda f: f['types'].pop('B')))
+case('type refused by Revit', 'FAIL', new=mod(lambda f: f['types'].update(B={'error': 'Constraints', 'refused': True})))
+case('volume differs', 'FAIL', new=mod(lambda f: f['types']['B'].update(volume=18.0)))
+case('does not flex (B same size as A)', 'FAIL', new=mod(lambda f: f['types'].update(B=tp())))
+case('geometry shifted', 'FAIL', new=mod(lambda f: f['types']['A'].update(bbox=[[0.5, 0, 0], [2.5, 1, 5]])))
+case('form not rebuilt', 'FAIL', forms_fail=['Extrusion 1: x'])
+case('element deleted by Revit', 'FAIL', deleted_on_commit=["Can't make Extrusion [5]"])
+# ---- connectors
+case('connector missing', 'FAIL', new=mod(lambda f: f['types']['A'].update(connectors=[])))
+case('connector radius', 'FAIL', new=mod(lambda f: f['types']['A']['connectors'][0].update(radius=0.5)))
+case('connector moved', 'FAIL', new=mod(lambda f: f['types']['A']['connectors'][0].update(origin=[1.2, 0, 0])))
+case('connector flipped', 'FAIL', new=mod(lambda f: f['types']['A']['connectors'][0].update(normal=[-1, 0, 0])))
+case('connector system', 'FAIL', new=mod(lambda f: f['types']['A']['connectors'][0].update(system='SupplyHydronic')))
+case('connector flow', 'FAIL', new=mod(lambda f: f['types']['A']['connectors'][0].update(flow=1)))
+case('connector shape', 'FAIL', new=mod(lambda f: f['types']['A']['connectors'][0].update(shape='Rectangular')))
+case('connector not created', 'FAIL', connectors_fail=['connector at [1,0,0]: x'], connectors_ok=0)
+# ---- parameters
+case('parameter missing', 'FAIL', new=mod(lambda f: f['param_facts'].pop('Weight')))
+case('parameter not created', 'FAIL', params_fail=['Weight: x'])
+case('shared GUID differs', 'FAIL', new=mod(lambda f: f['param_facts']['Weight'].update(guid='g-2')))
+case('formula lost', 'FAIL', new=mod(lambda f: f['param_facts']['Weight'].update(formula=None)))
+case('formula failed to set', 'FAIL', formulas_fail=['Weight = Width * 6 (x)'])
+case('instance/type flipped', 'FAIL', new=mod(lambda f: f['param_facts']['Width'].update(instance=True)))
+case('reporting flipped', 'FAIL', new=mod(lambda f: f['param_facts']['Width'].update(reporting=True)))
+case('driving value differs', 'FAIL', new=mod(lambda f: f['types']['A']['params'].update(Width=2.5)))
+case('association lost', 'FAIL', assoc_fail=['Radius -> Nominal Radius: cannot be associated'])
+case('non-driving value differs', 'WARNING', new=mod(lambda f: f['types']['A']['params'].update(Weight=13.0)))
+case('text value differs', 'WARNING', new=mod(lambda f: f['types']['A']['texts'].update(Model='B2')))
+case('formula text differs', 'WARNING', new=mod(lambda f: f['param_facts']['Weight'].update(formula='Width * 6.0')))
+# ---- constraints
+case('driving dimension lost', 'FAIL', constraints={'driving_lost': ['Width (reference not found)']})
+case('driving dimension removed by flex repair', 'FAIL', flex={'driving_removed': ['Width (blocked type B)']})
+case('lock lost', 'WARNING', constraints={'locks_lost': 2})
+case('lock removed by flex repair', 'WARNING', flex={'locks_removed': 1})
+case('sketch dims skipped', 'WARNING', constraints={'sketch_skipped': 12})
+# ---- nested
+case('nested type substituted (builder)', 'FAIL', nested_type_subst=['Flange: type "Std" not found, "Other" used'])
+case('nested type differs (measured)', 'FAIL', new=mod(lambda f: f['types']['A']['nested'][0].update(type='Other')))
+case('nested family replaced', 'FAIL', new=mod(lambda f: f['types']['A']['nested'][0].update(family='Elbow')))
+case('nested moved', 'FAIL', new=mod(lambda f: f['types']['A']['nested'][0].update(origin=[1, 0.3, 0])))
+case('nested mirrored', 'FAIL', new=mod(lambda f: f['types']['A']['nested'][0].update(mirrored=True)))
+case('nested missing', 'FAIL', new=mod(lambda f: f['types']['A'].update(nested=[])))
+case('nested not placed', 'FAIL', nested_fail=['Flange: x'], nested_ok=0)
+# ---- other
+case('rebuilt a different way', 'WARNING', limits=['1 array(s) rebuilt as fixed geometry'])
+case('builder warning', 'WARNING', warnings=['units: x'])
+case('fail beats not-checked', 'FAIL', ref=mod(lambda f: f.update(schema=1)), forms_fail=['x'])
+
+bad = 0
+for name, want, ref, new, rep in CASES:
+    if rep.get('constraints') is None:
+        rep.pop('constraints')
+    got = verify.verdict(rep, ref or None, new)['result']
+    ok = got == want
+    bad += not ok
+    print('%-4s %-44s want %-11s got %s' % ('ok' if ok else 'BAD', name, want, got))
+O = verify.overall
+tests = [(O([]), 'NOT CHECKED'), (O(['PASS', 'PASS']), 'PASS'), (O(['PASS', 'WARNING']), 'WARNING'), (O(['WARN']), 'WARNING'),
+         (O(['WARNING', 'NOT CHECKED']), 'NOT CHECKED'), (O(['NOT CHECKED', 'FAIL']), 'FAIL'), (O(['PASS', 'bogus']), 'NOT CHECKED')]
+for got, want in tests:
+    bad += got != want
+print('overall() %s' % ('ok' if all(g == w for g, w in tests) else 'BAD'))
+rep = report(limits=['x']); verify.verdict(rep, fp(), fp())
+s = {'root': 'Tank', 'source_revit': '2026', 'target_revit': '2024', 'result': 'WARNING', 'families': {'Tank': rep}}
+print('\n'.join(verify.summary_lines(s)))
+print('\n%d cases, %d wrong' % (len(CASES) + len(tests), bad))
+sys.exit(1 if bad else 0)

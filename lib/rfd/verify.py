@@ -83,9 +83,42 @@ def measure(doc):
             c['origin'] = [round(o.X, 4), round(o.Y, 4), round(o.Z, 4)]
         except Exception:
             pass
+        # a value that cannot be read is left out, and the comparison then reports it as NOT CHECKED
+        try:
+            z = ce.CoordinateSystem.BasisZ
+            c['normal'] = [round(z.X, 4), round(z.Y, 4), round(z.Z, 4)]
+        except Exception:
+            pass
+        try:
+            c['shape'] = str(ce.Shape)
+        except Exception:
+            pass
+        try:
+            c['system'] = str(ce.SystemClassification)
+        except Exception:
+            pass
+        for bip in ('RBS_PIPE_FLOW_DIRECTION_PARAM', 'RBS_DUCT_FLOW_DIRECTION_PARAM'):
+            try:
+                fp = ce.get_Parameter(getattr(BuiltInParameter, bip))
+                if fp is not None and fp.HasValue:
+                    c['flow'] = fp.AsInteger()
+            except Exception:
+                pass
         conns.append(c)
     conns.sort(key=lambda c: (c['domain'], c.get('origin', [0, 0, 0])))
+    nested = []
+    for fi in FilteredElementCollector(doc).OfClass(FamilyInstance):
+        try:
+            t = fi.GetTransform()
+            nested.append({'family': fi.Symbol.Family.Name, 'type': fi.Symbol.Name, 'mirrored': bool(fi.Mirrored),
+                           'origin': [round(t.Origin.X, 4), round(t.Origin.Y, 4), round(t.Origin.Z, 4)],
+                           'bx': [round(t.BasisX.X, 4), round(t.BasisX.Y, 4), round(t.BasisX.Z, 4)],
+                           'bz': [round(t.BasisZ.X, 4), round(t.BasisZ.Y, 4), round(t.BasisZ.Z, 4)]})
+        except Exception as ex:
+            nested.append({'error': str(ex).split('\n')[0]})
+    nested.sort(key=lambda n: (n.get('family', ''), n.get('origin', [0, 0, 0])))
     params = {}
+    texts = {}
     fm = doc.FamilyManager
     ft = fm.CurrentType
     if ft is not None:
@@ -95,13 +128,35 @@ def measure(doc):
                     v = ft.AsDouble(p)
                 elif p.StorageType == StorageType.Integer:
                     v = ft.AsInteger(p)
+                elif p.StorageType == StorageType.String:
+                    texts[p.Definition.Name] = ft.AsString(p) or ''
+                    continue
                 else:
                     continue
                 if v is not None:
                     params[p.Definition.Name] = v
             except Exception:
                 pass
-    return {'volume': round(vol, 6), 'solids': count, 'bbox': [bmin, bmax], 'connectors': conns, 'params': params}
+    return {'volume': round(vol, 6), 'solids': count, 'bbox': [bmin, bmax], 'connectors': conns, 'nested': nested,
+            'params': params, 'texts': texts}
+
+
+def param_facts(doc):
+    """Per parameter: shared GUID, formula, reporting, instance/type. Read once per family."""
+    out = {}
+    for p in doc.FamilyManager.Parameters:
+        d = {}
+        try:
+            d['instance'] = bool(p.IsInstance)
+            d['reporting'] = bool(p.IsReporting)
+            d['formula'] = p.Formula
+            d['shared'] = bool(p.IsShared)
+            d['guid'] = str(p.GUID) if p.IsShared else None
+            d['builtin'] = str(p.Definition.BuiltInParameter) != 'INVALID'
+        except Exception as ex:
+            d['error'] = str(ex).split('\n')[0]
+        out[p.Definition.Name] = d
+    return out
 
 
 def fingerprint(doc, strict=False):
@@ -143,7 +198,11 @@ def fingerprint(doc, strict=False):
         finally:
             if t.HasStarted() and not t.HasEnded():
                 t.RollBack()
-    return {'types': res, 'types_total': len(types)}
+    try:
+        facts = param_facts(doc)
+    except Exception:
+        facts = None
+    return {'types': res, 'types_total': len(types), 'param_facts': facts, 'schema': 2}
 
 
 def _close(a, b, rel, ab):
@@ -156,76 +215,322 @@ def _size(bb):
     return [bb[1][i] - bb[0][i] for i in range(3)]
 
 
-def compare(ref, new, rename=None):
-    """Returns (fails, warns, checked_types). Each message names the type and what differs."""
-    fails, warns = [], []
-    if not ref or not new:
-        return fails, warns, 0
-    rt, nt = ref['types'], new['types']
+WORDING = {'PASS': 'All supported checks passed.',
+           'WARNING': 'Family rebuilt, but manual review is required.',
+           'FAIL': 'Critical differences found. Do not use in a project.',
+           'NOT CHECKED': 'Verification incomplete or unavailable.'}
+# things this version never checks: listed in every result so that PASS is not read as "everything"
+NEVER_CHECKED = ['materials and appearance', 'visibility by view and detail level', 'subcategories',
+                 'symbolic lines and 2D detail', 'behaviour when connected to pipes, ducts or cables in a project',
+                 'how each shape changes when a parameter is edited by hand (only the saved types are compared)']
+
+
+def overall(results):
+    """FAIL beats NOT CHECKED beats WARNING beats PASS. Nothing tested is never PASS."""
+    res = ['WARNING' if r == 'WARN' else r for r in results]
+    if not res:
+        return 'NOT CHECKED'
+    for k in ('FAIL', 'NOT CHECKED', 'WARNING'):
+        if k in res:
+            return k
+    return 'PASS' if all(r == 'PASS' for r in res) else 'NOT CHECKED'
+
+
+def driving_params(D):
+    """Parameters that drive geometry: dimension labels, and parameters linked to an element or a nested
+    family. A wrong value in one of these changes the product, so it is a FAIL, not a note."""
+    out = set()
+    for d in D.get('dimensions', []):
+        if d.get('label'):
+            out.add(d['label'])
+    for key in ('forms', 'nested_instances', 'connectors'):
+        for e in D.get(key, []):
+            for a in e.get('assoc') or []:
+                if a.get('family_param'):
+                    out.add(a['family_param'])
+    return sorted(out)
+
+
+def _issue(issues, sev, what, action):
+    issues.append({'severity': sev, 'what': what, 'action': action})
+
+
+def _vec_close(a, b, tol):
+    return all(abs(a[i] - b[i]) <= tol for i in range(3))
+
+
+A_GEOM = 'Do not use this type. Open the rebuilt family, compare it with the original and fix the shape by hand.'
+A_CONN = 'Do not connect services to it. Fix the connector in the family editor to match the original.'
+A_PARAM = 'Add or correct this parameter in the rebuilt family before using it.'
+A_DRIVE = 'The shape will not follow this parameter. Add the dimension and label again in the family editor.'
+A_REVIEW = 'Open the rebuilt family and check this item by eye before using it.'
+A_EXPORT = 'Export the family again with the current version of the add-in, then rebuild.'
+
+
+def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None):
+    """Compare the measured source family with the rebuilt one, type by type.
+    Returns (checked_types, checked_connectors). Problems go to `issues`, anything that could not be
+    compared goes to `not_checked` - it is never counted as passed."""
+    issues = [] if issues is None else issues
+    not_checked = [] if not_checked is None else not_checked
+    driving = set(driving or [])
+    rt, nt = ref.get('types') or {}, new.get('types') or {}
     names_new = list(nt.keys())
     checked = 0
+    conn_checked = 0
+    old_schema = ref.get('schema', 1) < 2
+    if old_schema:
+        not_checked.append('Connector direction, shape, system and flow, nested family positions, text values and '
+                           'parameter GUID/formula/reporting: the package was exported by an older version. ' + A_EXPORT)
     for i, (name, r) in enumerate(rt.items()):
+        shown = name if name.strip() else '(unnamed type)'
         n = nt.get((rename or {}).get(name, name))
         if n is None:
             n = nt.get(name)
         if n is None and len(rt) == 1 and len(nt) == 1:
             n = nt[names_new[0]]
         if n is None:
-            warns.append('type "%s" not found after rebuild' % name)
+            _issue(issues, 'FAIL', 'Type "%s" is missing in the rebuilt family.' % shown, A_GEOM)
             continue
         if n.get('refused'):
-            fails.append('type "%s": %s' % (name, n['error']))
+            _issue(issues, 'FAIL', 'Type "%s": Revit cannot switch to it (%s).' % (shown, n['error']), A_GEOM)
             continue
-        if 'error' in r or 'error' in n:
-            warns.append('type "%s" could not be measured: %s' % (name, r.get('error') or n.get('error')))
+        if 'error' in n:
+            _issue(issues, 'FAIL', 'Type "%s" could not be measured in the rebuilt family (%s).' % (shown, n['error']), A_GEOM)
+            continue
+        if 'error' in r:
+            not_checked.append('Type "%s": the original could not be measured at export (%s).' % (shown, r['error']))
             continue
         checked += 1
+        # ---- geometry
         if not _close(r['volume'], n['volume'], VOL_REL, VOL_ABS):
-            fails.append('type "%s": volume %.4f -> %.4f ft3' % (name, r['volume'], n['volume']))
-        rs, ns = _size(r['bbox']), _size(n['bbox'])
+            _issue(issues, 'FAIL', 'Type "%s": volume changed from %.4f to %.4f ft3.' % (shown, r['volume'], n['volume']), A_GEOM)
+        rb, nb = r.get('bbox'), n.get('bbox')
+        rs, ns = _size(rb), _size(nb)
         if rs and ns:
             for k, ax in enumerate('XYZ'):
                 if not _close(rs[k], ns[k], BOX_REL, BOX_ABS):
-                    fails.append('type "%s": size %s %.4f -> %.4f ft' % (name, ax, rs[k], ns[k]))
+                    _issue(issues, 'FAIL', 'Type "%s": overall size in %s changed from %.4f to %.4f ft.' % (shown, ax, rs[k], ns[k]), A_GEOM)
+                elif abs(rb[0][k] - nb[0][k]) > BOX_ABS:
+                    _issue(issues, 'FAIL', 'Type "%s": geometry moved %.4f ft along %s from the family origin.'
+                           % (shown, nb[0][k] - rb[0][k], ax), A_GEOM)
         elif rs != ns:
-            fails.append('type "%s": geometry missing' % name)
-        rc, nc = r['connectors'], n['connectors']
+            _issue(issues, 'FAIL', 'Type "%s": geometry is missing.' % shown, A_GEOM)
+        elif not rs and r['volume'] == 0:
+            not_checked.append('Type "%s": no solid geometry to compare (the family may be 2D or symbolic only).' % shown)
+        # ---- connectors
+        rc, nc = r.get('connectors') or [], n.get('connectors') or []
         if len(rc) != len(nc):
-            fails.append('type "%s": connectors %d -> %d' % (name, len(rc), len(nc)))
+            _issue(issues, 'FAIL', 'Type "%s": %d connector(s) in the original, %d after the rebuild.' % (shown, len(rc), len(nc)), A_CONN)
         else:
             for a, b in zip(rc, nc):
+                at = 'connector at %s' % a.get('origin')
+                bad = False
+                if a.get('domain') != b.get('domain'):
+                    _issue(issues, 'FAIL', 'Type "%s": %s changed kind (%s -> %s).' % (shown, at, a.get('domain'), b.get('domain')), A_CONN); bad = True
                 for k in ('radius', 'width', 'height'):
-                    if k in a and k in b and a[k] and not _close(a[k], b[k], PAR_REL, 1e-4):
-                        fails.append('type "%s": connector %s %.4f -> %.4f ft' % (name, k, a[k], b[k]))
-        for p, v in r['params'].items():
-            if p not in n['params']:
-                continue
+                    if a.get(k) and a[k] > 0 and (k not in b or not _close(a[k], b[k], PAR_REL, 1e-4)):
+                        _issue(issues, 'FAIL', 'Type "%s": %s %s changed from %.4f to %s ft.' % (shown, at, k, a[k], b.get(k)), A_CONN); bad = True
+                if 'origin' in a and 'origin' in b and not _vec_close(a['origin'], b['origin'], 0.002):
+                    _issue(issues, 'FAIL', 'Type "%s": %s moved to %s.' % (shown, at, b['origin']), A_CONN); bad = True
+                for k, word in (('normal', 'points in a different direction'), ('shape', 'changed shape'),
+                                ('system', 'changed system classification'), ('flow', 'changed flow direction')):
+                    if k not in a:
+                        if not old_schema and k != 'flow':
+                            not_checked.append('Type "%s": %s %s could not be read from the original.' % (shown, at, k))
+                        continue
+                    if k not in b:
+                        _issue(issues, 'FAIL', 'Type "%s": %s %s is missing after the rebuild.' % (shown, at, k), A_CONN); bad = True
+                    elif (k == 'normal' and not _vec_close(a[k], b[k], 0.002)) or (k != 'normal' and a[k] != b[k]):
+                        _issue(issues, 'FAIL', 'Type "%s": %s %s (%s -> %s).' % (shown, at, word, a[k], b[k]), A_CONN); bad = True
+                if not bad:
+                    conn_checked += 1
+        # ---- nested instances
+        if 'nested' in r:
+            rn, nn = r['nested'], n.get('nested')
+            if nn is None:
+                not_checked.append('Type "%s": nested families could not be read after the rebuild.' % shown)
+            elif len(rn) != len(nn):
+                _issue(issues, 'FAIL', 'Type "%s": %d nested instance(s) in the original, %d after the rebuild.' % (shown, len(rn), len(nn)), A_GEOM)
+            else:
+                for a, b in zip(rn, nn):
+                    if 'error' in a or 'error' in b:
+                        not_checked.append('Type "%s": a nested instance could not be read.' % shown)
+                        continue
+                    who = 'nested "%s"' % a['family']
+                    if a['family'] != b['family']:
+                        _issue(issues, 'FAIL', 'Type "%s": %s was replaced by "%s".' % (shown, who, b['family']), A_GEOM)
+                        continue
+                    at = a['type'] if a['type'].strip() else a['family']
+                    if b['type'] not in (a['type'], at):
+                        _issue(issues, 'FAIL', 'Type "%s": %s uses type "%s" instead of "%s".' % (shown, who, b['type'], a['type']), A_GEOM)
+                    if not _vec_close(a['origin'], b['origin'], 0.002):
+                        _issue(issues, 'FAIL', 'Type "%s": %s moved from %s to %s.' % (shown, who, a['origin'], b['origin']), A_GEOM)
+                    if not _vec_close(a['bz'], b['bz'], 0.002) or not _vec_close(a['bx'], b['bx'], 0.002) or a['mirrored'] != b['mirrored']:
+                        _issue(issues, 'FAIL', 'Type "%s": %s is rotated or mirrored differently.' % (shown, who), A_GEOM)
+        # ---- parameter values
+        for p, v in r.get('params', {}).items():
+            if p not in n.get('params', {}):
+                continue        # reported once, below, as a missing parameter
             w = n['params'][p]
             if not _close(float(v), float(w), PAR_REL, PAR_ABS):
-                warns.append('type "%s": parameter "%s" %s -> %s' % (name, p, round(v, 5), round(w, 5)))
+                sev = 'FAIL' if p in driving else 'WARNING'
+                _issue(issues, sev, 'Type "%s": parameter "%s" is %s, the original is %s%s.'
+                       % (shown, p, round(w, 5), round(v, 5), ' (this parameter drives geometry)' if sev == 'FAIL' else ''),
+                       A_PARAM if sev == 'FAIL' else A_REVIEW)
+        for p, v in (r.get('texts') or {}).items():
+            w = (n.get('texts') or {}).get(p)
+            if w is not None and (v or '') != (w or ''):
+                _issue(issues, 'WARNING', 'Type "%s": text parameter "%s" differs.' % (shown, p), A_REVIEW)
+    # ---- parameters as such (once per family)
+    rf, nf = ref.get('param_facts'), new.get('param_facts')
+    if rf and nf:
+        for p, a in rf.items():
+            b = nf.get(p)
+            if b is None:
+                if a.get('builtin'):
+                    _issue(issues, 'WARNING', 'Built-in parameter "%s" does not exist in the older template.' % p, A_REVIEW)
+                else:
+                    _issue(issues, 'FAIL', 'Parameter "%s" is missing.' % p, A_PARAM)
+                continue
+            if 'error' in a or 'error' in b:
+                not_checked.append('Parameter "%s" could not be read.' % p)
+                continue
+            if a.get('guid') != b.get('guid') or a.get('shared') != b.get('shared'):
+                _issue(issues, 'FAIL', 'Parameter "%s": shared-parameter GUID differs (schedules and tags will not find it).' % p, A_PARAM)
+            if a.get('instance') != b.get('instance'):
+                _issue(issues, 'FAIL', 'Parameter "%s" changed between instance and type.' % p, A_PARAM)
+            if a.get('reporting') != b.get('reporting'):
+                _issue(issues, 'FAIL', 'Parameter "%s": reporting setting differs.' % p, A_PARAM)
+            fa = (a.get('formula') or '').replace(' ', '')
+            fb = (b.get('formula') or '').replace(' ', '')
+            if fa and not fb:
+                _issue(issues, 'FAIL', 'Parameter "%s" lost its formula (%s).' % (p, a.get('formula')), A_PARAM)
+            elif fa != fb:
+                _issue(issues, 'WARNING', 'Parameter "%s": formula text differs (%s -> %s).' % (p, a.get('formula'), b.get('formula')), A_REVIEW)
+    elif not old_schema:
+        not_checked.append('Parameter GUID, formula, reporting and instance/type settings could not be read.')
     if ref.get('types_total', 0) > len(rt):
-        warns.append('only the first %d of %d types were checked' % (len(rt), ref['types_total']))
-    return fails, warns, checked
+        not_checked.append('%d of %d types: only the first %d are compared.' % (ref['types_total'] - len(rt), ref['types_total'], len(rt)))
+    return checked, conn_checked
+
+
+def not_checked(report, reason):
+    report['verify'] = {'result': 'NOT CHECKED', 'checked': 0, 'types_expected': (report.get('expected') or {}).get('types', 0),
+                        'connectors_checked': 0, 'connectors_expected': (report.get('expected') or {}).get('connectors', 0),
+                        'issues': [], 'not_checked': [reason], 'never_checked': NEVER_CHECKED, 'fails': [], 'warns': [reason]}
+    return report['verify']
 
 
 def verdict(report, ref, new, rename=None):
-    """Sets report['verify'] = {result, checked, fails, warns}. Geometry or connector change = FAIL."""
-    if not ref:
-        report['verify'] = {'result': 'NOT CHECKED', 'checked': 0, 'fails': [],
-                            'warns': ['package made by v0.1 - export again with v0.2 or later to check it']}
-        return report['verify']
-    fails, warns, checked = compare(ref, new, rename)
-    if report.get('forms_fail'):
-        fails.append('%d form(s) not rebuilt' % len(report['forms_fail']))
-    if report.get('nested_ok', 0) < report.get('nested_total', 0):
-        fails.append('nested families %d/%d' % (report['nested_ok'], report['nested_total']))
-    c = report.get('constraints', {})
-    if c.get('sketch_skipped'):
-        warns.append('%d sketch dimension(s) not rebuilt: those shapes keep their size but will not flex' % c['sketch_skipped'])
-    if c.get('failed'):
-        warns.append('%d constraint(s) not rebuilt' % len(c['failed']))
-    for m in report.get('warnings', []) + report.get('formulas_fail', []):
-        warns.append(m)
-    result = 'FAIL' if fails else ('WARN' if warns else 'PASS')
-    report['verify'] = {'result': result, 'checked': checked, 'fails': fails, 'warns': warns}
+    """Sets report['verify']. FAIL = a critical difference. NOT CHECKED = something could not be verified
+    (never PASS when no type was tested). WARNING = rebuilt, review needed. PASS = every supported check ran clean."""
+    exp = report.get('expected') or {}
+    issues, nc = [], []
+    checked = conn_checked = 0
+    if not ref or not ref.get('types'):
+        nc.append('No measurements of the original in this package (exported by v0.1). ' + A_EXPORT)
+    elif not new or not new.get('types'):
+        nc.append('The rebuilt family could not be measured.')
+    else:
+        checked, conn_checked = compare(ref, new, rename, report.get('driving_params'), issues, nc)
+    # ---- losses recorded while rebuilding (these do not depend on the measurements)
+    for m in report.get('forms_fail', []):
+        _issue(issues, 'FAIL', 'A solid or void was not rebuilt: %s' % m, A_GEOM)
+    for m in report.get('deleted_on_commit', []):
+        _issue(issues, 'FAIL', 'Revit deleted rebuilt elements because they failed to regenerate: %s' % m, A_GEOM)
+    for m in report.get('nested_fail', []):
+        _issue(issues, 'FAIL', 'Nested family not placed: %s' % m, A_GEOM)
+    if not report.get('nested_fail') and report.get('nested_ok', 0) < report.get('nested_total', 0):
+        _issue(issues, 'FAIL', 'Nested families placed: %d of %d.' % (report['nested_ok'], report['nested_total']), A_GEOM)
+    for m in report.get('nested_type_subst', []):
+        _issue(issues, 'FAIL', 'Wrong nested type: %s' % m, A_GEOM)
+    for m in report.get('connectors_fail', []):
+        _issue(issues, 'FAIL', 'Connector not rebuilt: %s' % m, A_CONN)
+    if not report.get('connectors_fail') and report.get('connectors_ok', 0) < report.get('connectors_total', 0):
+        _issue(issues, 'FAIL', 'Connectors rebuilt: %d of %d.' % (report['connectors_ok'], report['connectors_total']), A_CONN)
+    for m in report.get('params_fail', []):
+        _issue(issues, 'FAIL', 'Parameter not created: %s' % m, A_PARAM)
+    for m in report.get('assoc_fail', []):
+        _issue(issues, 'FAIL', 'Parameter link not restored: %s' % m,
+               'The element will not follow this parameter. Link it again in the family editor (the small button beside the property).')
+    for m in report.get('formulas_fail', []):
+        _issue(issues, 'FAIL', 'Formula not restored: %s' % m, A_PARAM)
+    for m in report.get('values_fail', []):
+        _issue(issues, 'WARNING', 'A value could not be set: %s' % m, A_REVIEW)
+    c = report.get('constraints') or {}
+    fx = report.get('flex') or {}
+    for m in c.get('driving_lost', []):
+        _issue(issues, 'FAIL', 'Driving dimension not rebuilt: %s' % m, A_DRIVE)
+    for m in fx.get('driving_removed', []):
+        _issue(issues, 'FAIL', 'Driving dimension removed so the types could switch: %s' % m, A_DRIVE)
+    for m in fx.get('types_refused', []):
+        _issue(issues, 'FAIL', 'Revit refuses a type: %s' % m, A_GEOM)
+    for m in fx.get('remove_failed', []):
+        _issue(issues, 'WARNING', 'A blocking lock could not be removed: %s' % m, A_REVIEW)
+    lost = c.get('locks_lost', 0) + fx.get('locks_removed', 0)
+    if lost:
+        _issue(issues, 'WARNING', '%d lock(s) were not rebuilt. Shapes held by them keep their size but may not follow the parameters.' % lost,
+               'Flex the family (change each driving parameter) and check that the shape follows.')
+    plain = c.get('sketch_skipped', 0) - len([m for m in c.get('driving_lost', []) if 'inside a sketch' in m])
+    if plain > 0:
+        _issue(issues, 'WARNING', '%d dimension(s) inside sketches were not rebuilt.' % plain,
+               'Flex the family and check that each profile follows its parameters.')
+    for m in report.get('limits', []):
+        if not m.startswith('removed '):
+            _issue(issues, 'WARNING', 'Rebuilt in a different way: %s' % m, A_REVIEW)
+    for m in report.get('warnings', []):
+        _issue(issues, 'WARNING', m, A_REVIEW)
+    for m in report.get('export_warnings', []):
+        _issue(issues, 'WARNING', 'Reported at export: %s' % m, A_REVIEW)
+    if 'constraints' not in report:
+        nc.append('Constraints were not rebuilt or not recorded, so locks and labels are unverified.')
+    types_expected = exp.get('types', len((ref or {}).get('types') or {}))
+    conn_expected = exp.get('connectors', report.get('connectors_total', 0)) * max(types_expected, 1)
+    fails = [i['what'] for i in issues if i['severity'] == 'FAIL']
+    warns = [i['what'] for i in issues if i['severity'] == 'WARNING']
+    if fails:
+        result = 'FAIL'
+    elif checked == 0 or nc:
+        result = 'NOT CHECKED'
+    elif warns:
+        result = 'WARNING'
+    else:
+        result = 'PASS'
+    report['verify'] = {'result': result, 'checked': checked, 'types_expected': types_expected,
+                        'connectors_checked': conn_checked, 'connectors_expected': conn_expected,
+                        'issues': issues, 'not_checked': nc, 'never_checked': NEVER_CHECKED,
+                        'fails': fails, 'warns': warns}
     return report['verify']
+
+
+def summary_lines(summary, max_items=8):
+    """The short, plain-English result for the user. Details stay in RFD_report.txt."""
+    res = summary.get('result', 'NOT CHECKED')
+    L = ['%s  (Revit %s -> %s)' % (summary.get('root'), summary.get('source_revit'), summary.get('target_revit')), '',
+         '%s - %s' % (res, WORDING.get(res, '')), '']
+    tc = te = cc = ce = 0
+    items = []
+    for name, r in summary.get('families', {}).items():
+        v = r.get('verify', {})
+        tc += v.get('checked', 0); te += v.get('types_expected', 0)
+        cc += v.get('connectors_checked', 0); ce += v.get('connectors_expected', 0)
+        for i in v.get('issues', []):
+            items.append((0 if i['severity'] == 'FAIL' else 2, '[%s] %s: %s' % (i['severity'], name, i['what']), i['action']))
+        for m in v.get('not_checked', []):
+            items.append((1, '[NOT CHECKED] %s: %s' % (name, m), ''))
+    L.append('Family types tested: %d of %d' % (tc, te))
+    L.append('Connectors verified: %d of %d' % (cc, ce))
+    nf = len([i for i in items if i[0] == 0]); nw = len([i for i in items if i[0] == 2]); nn = len([i for i in items if i[0] == 1])
+    L.append('Critical differences: %d    Review items: %d    Not checked: %d' % (nf, nw, nn))
+    L.append('')
+    items.sort(key=lambda t: t[0])
+    for _, what, action in items[:max_items]:
+        L.append(what)
+        if action:
+            L.append('   What to do: %s' % action)
+    if len(items) > max_items:
+        L.append('... and %d more (see the full report).' % (len(items) - max_items))
+    L.append('')
+    L.append('Never checked by this version: ' + '; '.join(NEVER_CHECKED) + '.')
+    return L
