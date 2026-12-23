@@ -344,7 +344,7 @@ class Builder(object):
             self.warn('size tables: %s' % ex)
 
     # ---------- reference planes / lines ----------
-    def build_ref_planes(self, create=True):
+    def build_ref_planes(self, create=True, only=None):
         # Two passes: create=False maps template planes only (before forms are sketched, so sketches can't
         # pick up automatic ties to planes that later move); create=True adds the family's own planes.
         doc = self.doc
@@ -358,6 +358,8 @@ class Builder(object):
         plan = self.plan()
         for rd in self.D['ref_planes']:
             if rd['id'] in self.rp_map:
+                continue
+            if only is not None and rd['id'] not in only:
                 continue
             n = X(rd['normal']); b = X(rd['bubble'])
             match = None
@@ -436,8 +438,63 @@ class Builder(object):
         n = (n - d.Multiply(n.DotProduct(d))).Normalize()
         return SketchPlane.Create(self.doc, Plane.CreateByNormalAndOrigin(n, p0))
 
-    def build_ref_lines(self):
+    def late_planes(self):
+        """Unnamed reference planes of the family that a parameter moves (a labelled dimension ends on
+        them), plus planes locked onto those. They are made after every other lock exists: made earlier,
+        Revit ties the still-unlocked sketches and reference lines to them (automatic sketch dimensions),
+        and the plane then cannot move without breaking the locks added later."""
+        if hasattr(self, 'late_ids'):
+            return self.late_ids
+        cand = set()
+        for rd in self.D['ref_planes']:
+            if rd['id'] not in self.rp_map and rd.get('name') in (None, '', 'Reference Plane'):
+                cand.add(rd['id'])
+        for nd in self.D.get('nested_instances', []):
+            cand.discard(nd.get('host_id'))
+        late = set()
+        dims = self.D.get('dimensions', [])
+        for d in dims:
+            if d.get('label'):
+                for r in d['refs']:
+                    if r.get('t') == 'rp' and r.get('elem_id') in cand:
+                        late.add(r['elem_id'])
+        grew = True
+        while grew:
+            grew = False
+            for d in dims:
+                if d.get('label') or not d.get('locked') or len(d['refs']) != 2:
+                    continue
+                ids = [r.get('elem_id') for r in d['refs'] if r.get('t') == 'rp']
+                if len(ids) == 2 and (ids[0] in late) != (ids[1] in late):
+                    other = ids[1] if ids[0] in late else ids[0]
+                    if other in cand:
+                        late.add(other); grew = True
+        self.late_ids = late
+        return late
+
+    def build_refs_in_order(self):
+        """The family's own reference planes and reference lines, in the order they were first made
+        (element id). Revit ties each new line to the nearest references that exist at that moment
+        (automatic sketch dimensions); a plane that was added later in the original must also be added
+        later here, or lines get tied to it and it cannot move without breaking the locks."""
+        items = []
+        for rd in self.D['ref_planes']:
+            if rd['id'] not in self.rp_map and rd['id'] not in self.late_planes():
+                items.append((rd['id'], 'rp'))
         for rl in self.D.get('ref_lines', []):
+            items.append((rl['id'], 'rl'))
+        items.sort()
+        for i, kind in items:
+            if kind == 'rp':
+                self.build_ref_planes(create=True, only=set([i]))
+            else:
+                self.build_ref_lines(only=set([i]))
+            self.doc.Regenerate()
+
+    def build_ref_lines(self, only=None):
+        for rl in self.D.get('ref_lines', []):
+            if only is not None and rl['id'] not in only:
+                continue
             st = DB.SubTransaction(self.doc); st.Start()
             try:
                 c = mk_curve(rl['curve'])

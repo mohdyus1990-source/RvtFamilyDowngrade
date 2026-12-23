@@ -75,3 +75,27 @@ a real re-export is still needed):
 | Standard AT12 | NOT CHECKED | needs the re-export |
 
 Offline logic tests: 76 of 76.
+
+## Second fix round - 23 Dec 2026 (Revit 2024.3, in memory, nothing saved)
+
+Both remaining FAILs had one root cause: the rebuild did not reproduce how the original holds its profile
+curves and reference lines.
+
+| Defect | Cause | Fix |
+|---|---|---|
+| OS2 MCP: STANDARD type refused | Revit tied free ends of reference lines to the plane that `TextOffset` moves (automatic sketch dimensions). Moving the plane then pulled locked geometry. The original has its own automatic dimensions there, to other references | The original's automatic sketch dimensions are rebuilt as ordinary unlocked dimensions, so those ends are already taken. Unnamed planes moved by a parameter are made after the other locks |
+| OS2 MCP: body did not follow `MCPBody` | The lock between the curved body profile and its reference arc was skipped (only straight profile lines were handled, through the side face) | Locks and dimensions on profile curves are made on the curve itself, as in the original. Works outside sketch mode in 2024. Side-face lock is the fallback |
+| Arc lock made but not holding | Made in a view that sees the arc edge-on | Arcs are aligned only in a view that looks straight at their plane |
+| OS2 PSU 90A: conduit connector moved | Same cause: the cut top face was rebuilt with side-face locks, so its shape differed in the 90A type | Fixed by the direct profile locks |
+
+Result (same hand-typed join/cut groups; real re-export from Revit 2026 still needed):
+
+| Family | Result | Types | Connectors | Locks removed by repair |
+|---|---|---|---|---|
+| OS2 Controller | WARNING | 3 of 3 | 3 of 3 | 0 |
+| OS2 30,60,90A PSU | WARNING | 4 of 4 | 8 of 8 | 0 |
+| OS2 MCP | WARNING | 3 of 3 | 3 of 3 | 0 |
+| Standard AT12 | NOT CHECKED | 1 of 1 | - | needs the re-export |
+
+Open: 6 locks in OS2 MCP end on an element kind the exporter does not classify yet (WARNING).
+Offline logic tests: 76 of 76.

@@ -34,6 +34,13 @@ def resolve(b, r):
         if r.get('end') is not None:
             return mc.GeometryCurve.GetEndPointReference(r['end'])
         return mc.GeometryCurve.Reference
+    if t == 'sketch':
+        mc = _sketch_curve(b, r)
+        if mc is None:
+            return None
+        if r.get('end') is not None:
+            return mc.GeometryCurve.GetEndPointReference(r['end'])
+        return mc.GeometryCurve.Reference
     if t == 'inst':
         fi = b.inst_map.get(r['elem_id'])
         if fi is None:
@@ -83,11 +90,23 @@ def _views_for(b, dim):
     (the line is seen as a point) is created without error but can then block every type change, so those
     views are tried last. Among the rest, the view the original dimension lay in comes first."""
     dirs = []
+    arcn = []       # an arc can only be aligned or dimensioned in a view that looks straight at its plane
     for r in dim['refs']:
         if r.get('t') == 'refline' and r.get('elem_id') in b.rl_map:
             try:
                 c = b.rl_map[r['elem_id']].GeometryCurve
                 dirs.append((c.GetEndPoint(1) - c.GetEndPoint(0)).Normalize())
+                if isinstance(c, Arc):
+                    arcn.append(c.Normal)
+            except Exception:
+                pass
+        elif r.get('t') == 'sketch':
+            try:
+                sc = r.get('curve') or {}
+                if sc.get('type') == 'Arc' and sc.get('normal'):
+                    arcn.append(X(sc['normal']).Normalize())
+                elif 'p0' in sc:
+                    dirs.append((X(sc['p1']) - X(sc['p0'])).Normalize())
             except Exception:
                 pass
     n = None
@@ -104,6 +123,8 @@ def _views_for(b, dim):
         score = 0.0
         if any(abs(d.DotProduct(vd)) > 0.99 for d in dirs):
             score += 5000.0     # last resort: only when no other view can hold the dimension
+        if any(abs(a.DotProduct(vd)) < 0.99 for a in arcn):
+            score += 3000.0
         if not (dim.get('view') and v.Name == dim['view'] and (not dim.get('view_type') or str(v.ViewType) == dim['view_type'])):
             score += 1000.0
         if n is not None and abs(vd.DotProduct(n)) > 0.01:
@@ -158,6 +179,100 @@ def _same_curve(a, c, tol=1e-5):
     q0 = c.GetEndPoint(0); q1 = c.GetEndPoint(1)
     return ((p0.DistanceTo(q0) < tol and p1.DistanceTo(q1) < tol) or
             (p0.DistanceTo(q1) < tol and p1.DistanceTo(q0) < tol))
+
+
+def _sketch_curve(b, r):
+    """The rebuilt profile curve that matches an exported sketch reference, or None."""
+    el = (b.form_map or {}).get(r.get('form'))
+    c = r.get('curve') or {}
+    if el is None or 'p0' not in c:
+        return None
+    try:
+        sk = getattr(el, r.get('sketch_attr') or 'Sketch')
+        ids = sk.GetAllElements()
+    except Exception:
+        return None
+    for i in ids:
+        e = b.doc.GetElement(i)
+        try:
+            g = e.GeometryCurve
+        except Exception:
+            continue
+        if g is None or not _same_curve(c, g):
+            continue
+        if c.get('type') == 'Arc':
+            if not isinstance(g, Arc) or 'pm' not in c or g.Evaluate(0.5, True).DistanceTo(X(c['pm'])) > 1e-5:
+                continue
+        elif not isinstance(g, Line):
+            continue
+        return e
+    return None
+
+
+def _direct_sketch(b, dim, rep, is_eq):
+    """Rebuild a lock or dimension on a profile curve with a reference to the curve itself, as in the
+    original. Returns True when it was made."""
+    if dim['class'] not in ('Dimension', 'LinearDimension'):
+        return False
+    refs = []
+    for r in dim['refs']:
+        if r.get('t') not in KINDS_OK and r.get('t') != 'sketch':
+            return False
+        refs.append(resolve(b, r))
+    if None in refs or len(refs) < 2:
+        return False
+    fc = b.doc.FamilyCreate
+    label = b.fm.get_Parameter(dim['label']) if dim.get('label') else None
+    if dim.get('label') and label is None:
+        return False
+    align = dim['class'] == 'Dimension' and len(refs) == 2 and dim.get('locked') and not label
+    ln = None
+    if not align:
+        ln = _dim_line(dim)
+        if ln is None or not isinstance(ln, Line):
+            return False
+    for v in _views_for(b, dim):
+        if align:
+            def mk(v=v):
+                a = fc.NewAlignment(v, refs[0], refs[1])
+                a.IsLocked = True
+                return a
+        else:
+            vd = v.ViewDirection
+            dvec = ln.Direction
+            if abs(dvec.DotProduct(vd)) > 1e-6:
+                continue
+            o0 = ln.GetEndPoint(0)
+            o0 = o0 - vd.Multiply((o0 - v.Origin).DotProduct(vd))
+            l2 = Line.CreateBound(o0, o0 + dvec)
+
+            def mk(v=v, l2=l2):
+                ra = ReferenceArray()
+                for r in refs:
+                    ra.Append(r)
+                dm = fc.NewDimension(v, l2, ra)
+                if is_eq:
+                    dm.AreSegmentsEqual = True
+                if label is not None:
+                    dm.FamilyLabel = label
+                elif dim.get('locked') and dm.NumberOfSegments == 0:
+                    dm.IsLocked = True
+                return dm
+        res, err = _try(b, mk)
+        if res is not None:
+            _record(b, res, label is not None or is_eq, False)
+            if align:
+                rep['locks_ok'] += 1
+            else:
+                rep['dims_ok'] += 1
+                if is_eq:
+                    rep['eq_ok'] += 1
+                if label is not None:
+                    rep['labels_ok'] += 1
+            rep['sketch_ok'] = rep.get('sketch_ok', 0) + 1
+            rep['sketch_direct'] = rep.get('sketch_direct', 0) + 1
+            return True
+    return False
 
 
 def _sketch_to_face(b, r):
@@ -222,6 +337,49 @@ def _record(b, el, labelled, converted=False):
         pass
 
 
+def _is_auto(dim):
+    """An automatic sketch dimension of the original: Revit's own record of what each free end of a
+    reference line is tied to. It has no view, no lock and no label."""
+    if dim.get('label') or dim.get('locked') or str(dim.get('equal')) == 'True' or dim.get('view') is not None:
+        return False
+    if dim.get('class') != 'LinearDimension' or len(dim.get('refs') or []) != 2:
+        return False
+    for r in dim['refs']:
+        if r.get('t') not in ('refline', 'rp', 'level', 'sketch'):
+            return False
+    return True
+
+
+def _plain_dim(b, dim):
+    """Rebuild an automatic sketch dimension as an ordinary, unlocked dimension. It constrains nothing,
+    but while it exists Revit does not tie that end to another reference (for example to a plane that a
+    parameter moves, which then drags locked geometry and makes Revit refuse the type)."""
+    refs = []
+    for r in dim['refs']:
+        refs.append(resolve(b, r))
+    ln = _dim_line(dim)
+    if None in refs or ln is None or not isinstance(ln, Line):
+        return None
+    for v in _views_for(b, dim):
+        vd = v.ViewDirection
+        dvec = ln.Direction
+        if abs(dvec.DotProduct(vd)) > 1e-6:
+            continue
+        o0 = ln.GetEndPoint(0)
+        o0 = o0 - vd.Multiply((o0 - v.Origin).DotProduct(vd))
+        l2 = Line.CreateBound(o0, o0 + dvec)
+
+        def mk(v=v, l2=l2):
+            ra = ReferenceArray()
+            for r in refs:
+                ra.Append(r)
+            return b.doc.FamilyCreate.NewDimension(v, l2, ra)
+        res, err = _try(b, mk)
+        if res is not None:
+            return eid(res.Id)
+    return None
+
+
 def rebuild(b):
     b.created_constraints = []
     b.created_src = {}
@@ -237,7 +395,7 @@ def rebuild(b):
     # locks first, labelled dimensions last
     order = []
     for d in dims:
-        if not d.get('label') and str(d.get('equal')) != 'True':
+        if not d.get('label') and str(d.get('equal')) != 'True' and not _is_auto(d):
             order.append(d)
     for d in dims:
         if not d.get('label') and str(d.get('equal')) == 'True':
@@ -245,14 +403,57 @@ def rebuild(b):
     for d in dims:
         if d.get('label'):
             order.append(d)
+    # The original's automatic sketch dimensions, after the real constraints and before the late planes:
+    # they claim each free end before a plane that moves exists. If one of them then stops a later
+    # label or lock from being made, they are all removed, that one is made, and they are made again.
+    for d in dims:
+        if _is_auto(d):
+            order.append(d)
+    # dimensions that end on a late plane (see Builder.late_planes) wait until every other constraint exists
+    late = b.late_planes() if hasattr(b, 'late_planes') else set()
+    if late:
+        first = []; second = []
+        for d in order:
+            hit = False
+            for r in d['refs']:
+                if r.get('t') == 'rp' and r.get('elem_id') in late:
+                    hit = True
+            (second if hit else first).append(d)
+        order = first + [None] + second
+    autos_made = []
+    retried = set()
     for dim in order:
+        if dim is None:
+            # Flex through every type first: Revit then ties each still-free end of a sketch or reference
+            # line to the references that exist now, as it did when the original was drawn, instead of to
+            # the late planes.
+            cur = fm.CurrentType
+            for ft in list(fm.Types):
+                _switch_one(b, ft.Name)
+            if cur is not None:
+                _switch_one(b, cur.Name)
+            res, err = txn.run(doc, 'RFD late planes', lambda: (b.build_ref_planes(create=True, only=late), doc.Regenerate(), True)[2])
+            if err:
+                rep['failed'].append('late reference planes: %s' % err)
+            rep['late_planes'] = len(late)
+            continue
         b._cur_dim = dim.get('id')
+        src_dim = dim
+        if _is_auto(dim):
+            made = _plain_dim(b, dim)
+            if made is not None:
+                autos_made.append((made, dim))
+            key = 'auto_ok' if made is not None else 'auto_skipped'
+            rep[key] = rep.get(key, 0) + 1
+            continue
         converted = False
         is_eq = str(dim.get('equal')) == 'True'
         kinds = []
         for r in dim['refs']:
             kinds.append(r.get('t'))
         if 'sketch' in kinds:
+            if (dim.get('locked') or dim.get('label') or is_eq) and _direct_sketch(b, dim, rep, is_eq):
+                continue
             conv = _convert_sketch_refs(b, dim) if (dim.get('locked') or dim.get('label') or is_eq) else None
             if conv is None or kinds.count('sketch') == len(kinds):
                 rep['sketch_skipped'] += 1
@@ -392,6 +593,16 @@ def rebuild(b):
             else:
                 err = 'dimension class %s not supported' % dim['class']
                 break
+        if not done and autos_made and src_dim.get('id') not in retried:
+            retried.add(src_dim.get('id'))
+            gone = [i for i, a in autos_made]
+            txn.run(doc, 'RFD constraint', lambda: [doc.Delete(ElementId(i)) for i in gone] and True)
+            rep['auto_ok'] = rep.get('auto_ok', 0) - len(autos_made)
+            order.append(src_dim)
+            for i, a in autos_made:
+                order.append(a)
+            autos_made = []
+            continue
         if not done:
             rep['failed'].append('%s %s: %s' % (dim['class'], dim.get('label') or ('lock' if dim.get('locked') else ''), err))
             if is_eq:

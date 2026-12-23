@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.2 - Verified Downgrade (branch `v0.2.2`, not released, not yet run in Revit)
+## 0.2.2 - Verified Downgrade (branch `v0.2.2`, not released; in-memory tests in Revit 2024 only)
 
 - Result is now PASS, WARNING, FAIL or NOT CHECKED. Nothing tested is never PASS.
 - FAIL for: missing type, type Revit refuses, changed or shifted geometry, form not rebuilt, element deleted by
@@ -17,6 +17,10 @@
   the older Revit is created as `<name> (family)` with the same GUID.
 - Dimensions to reference lines are no longer made in a view that looks along the line.
 - Known limitations of 0.2.1 all still apply.
+- Locks and dimensions on profile curves are rebuilt on the curve itself, arcs included. Side-face lock is the fallback.
+- The original's automatic sketch dimensions are rebuilt as plain dimensions, so Revit does not tie free ends to
+  a plane that a parameter moves. Such planes are made after the other locks.
+- Arcs are aligned only in a view that looks straight at their plane.
 
 ## 0.2.1 - in testing
 
