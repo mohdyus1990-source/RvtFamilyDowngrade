@@ -88,6 +88,8 @@ def _loop_groups(loops):
 
 
 class Builder(object):
+    PROBE_CONNECTOR = True
+
     def __init__(self, app, data, template, doc=None, generic_template=False):
         self.app = app
         self.D = data
@@ -107,7 +109,8 @@ class Builder(object):
                        'connectors_total': len(data['connectors']), 'warnings': [], 'limits': [],
                        # critical losses, each one makes the check FAIL (never hidden in 'warnings')
                        'params_fail': [], 'assoc_fail': [], 'nested_fail': [], 'nested_type_subst': [],
-                       'connectors_fail': [], 'values_fail': []}
+                       'connectors_fail': [], 'values_fail': [], 'combos_fail': [], 'combos_ok': 0,
+                       'combos_total': len(data.get('combinations') or []), 'param_rename': {}}
 
     def warn(self, m):
         self.report['warnings'].append(m)
@@ -226,11 +229,56 @@ class Builder(object):
             if n not in have:
                 have[n] = fm.NewType(n)
         existing = {}
+        by_bip = {}
         for p in fm.Parameters:
             existing[p.Definition.Name] = p
+            try:
+                bip = str(p.Definition.BuiltInParameter)
+                if bip != 'INVALID':
+                    by_bip[bip] = p
+            except Exception:
+                pass
         plist = []
         for pd in self.D['parameters']:
             fp = existing.get(pd['name'])
+            if pd['builtin']:
+                # built-in parameters are matched by their internal id: Revit renames them between versions
+                if pd.get('bip') and pd['bip'] != 'INVALID':
+                    fp = by_bip.get(pd['bip'])
+                    if fp is not None and fp.Definition.Name != pd['name']:
+                        self.report['param_rename'][pd['name']] = fp.Definition.Name
+                elif fp is not None and str(fp.Definition.BuiltInParameter) == 'INVALID':
+                    fp = None
+            elif fp is not None and str(fp.Definition.BuiltInParameter) != 'INVALID':
+                # the older template has a built-in parameter with this name: the family's own parameter
+                # cannot share the name, so it is created as "<name> (family)" (a shared one keeps its GUID)
+                fp = None
+                alt = pd['name'] + ' (family)'
+                try:
+                    q = dict(pd); q['name'] = alt
+                    if pd['shared'] and pd.get('guid'):
+                        fp = self._add_shared(q)
+                    else:
+                        fp = fm.AddParameter(alt, find_group(pd['group']), find_spec(pd['spec']), pd['instance'])
+                    self.report['params_added'] += 1
+                    self.report['param_rename'][pd['name']] = alt
+                    self.report['limits'].append('parameter "%s" is named "%s": Revit %s already has a built-in parameter '
+                                                 'called "%s"' % (pd['name'], alt, self.app.VersionNumber, pd['name']))
+                except Exception as ex:
+                    self.report['params_fail'].append('%s: %s' % (pd['name'], str(ex).split('\n')[0]))
+                    continue
+                if pd['formula']:
+                    self.formulas.append((fp, pd['formula']))
+                plist.append((fp, pd))
+                continue
+            if fp is not None and pd['builtin'] and fp.IsInstance != pd['instance']:
+                try:
+                    if pd['instance']:
+                        fm.MakeInstance(fp)
+                    else:
+                        fm.MakeType(fp)
+                except Exception as ex:
+                    self.warn('built-in parameter %s could not be made %s' % (pd['name'], 'instance' if pd['instance'] else 'type'))
             if fp is None:
                 if pd['builtin']:
                     continue
@@ -263,7 +311,11 @@ class Builder(object):
 
     def set_formulas(self):
         from . import txn
+        ren = self.report.get('param_rename') or {}
         for fp, f in self.formulas:
+            for a, bname in ren.items():
+                if a in f:
+                    self.warn('formula of %s mentions "%s", which is "%s" here: check it' % (fp.Definition.Name, a, bname))
             def fn(fp=fp, f=f):
                 self.fm.SetFormula(fp, f)
                 return True
@@ -687,6 +739,29 @@ class Builder(object):
             raise Exception('swept blend failed: %s' % ex)
         raise Exception('unsupported form %s' % k)
 
+    def build_combinations(self):
+        """Join Geometry / Cut Geometry: without this a void is rebuilt but cuts nothing."""
+        for cb in self.D.get('combinations') or []:
+            st = DB.SubTransaction(self.doc); st.Start()
+            try:
+                arr = CombinableElementArray()
+                n = 0
+                for i in cb['members']:
+                    els = [self.form_map.get(i)] + list(self.extra_forms.get(i, []))
+                    for el in els:
+                        if el is not None:
+                            arr.Append(el); n += 1
+                if n < len(cb['members']) or n < 2:
+                    raise Exception('%d of %d members were rebuilt' % (n, len(cb['members'])))
+                self.doc.CombineElements(arr)
+                self.doc.Regenerate()
+                st.Commit()
+                self.report['combos_ok'] += 1
+            except Exception as ex:
+                if st.HasStarted() and not st.HasEnded():
+                    st.RollBack()
+                self.report['combos_fail'].append('join/cut of forms %s: %s' % (cb['members'], str(ex).split('\n')[0]))
+
     def build_forms(self):
         for fd in self.D['forms']:
             st = DB.SubTransaction(self.doc); st.Start()
@@ -707,7 +782,10 @@ class Builder(object):
         best = None
         els = elements if elements is not None else list(self.form_map.values())
         geos = []
+        seen = set()
         for el in els:
+            if el is None:
+                continue
             ge = el.get_Geometry(opt)
             has = False
             if ge is not None:
@@ -719,11 +797,15 @@ class Builder(object):
             else:
                 # joined with others or cut by a void: the solid lives in the GeomCombination
                 for gc in FilteredElementCollector(self.doc).OfClass(GeomCombination):
-                    try:
-                        if gc.Contains(el):
-                            geos.append(gc.get_Geometry(opt))
-                    except Exception:
-                        pass
+                    if eid(gc.Id) in seen:
+                        continue
+                    inside = False
+                    for m in gc.AllMembers:
+                        if m.Id == el.Id:
+                            inside = True
+                    if inside:
+                        seen.add(eid(gc.Id))
+                        geos.append(gc.get_Geometry(opt))
         for ge in geos:
             if ge is None:
                 continue
@@ -895,18 +977,48 @@ class Builder(object):
                 self.report['nested_fail'].append('%s: %s' % (nd['family'], str(ex).split('\n')[0]))
 
     # ---------- connectors ----------
+    def _new_connector(self, cd, ref):
+        doc = self.doc
+        if cd['domain'] == 'DomainPiping':
+            return ConnectorElement.CreatePipeConnector(doc, getattr(PipeSystemType, cd['system'], PipeSystemType.Global), ref)
+        if cd['domain'] == 'DomainHvac':
+            return ConnectorElement.CreateDuctConnector(doc, getattr(DuctSystemType, cd['system'], DuctSystemType.Global),
+                                                        getattr(ConnectorProfileType, cd['shape']), ref)
+        if cd['domain'] == 'DomainElectrical':
+            return ConnectorElement.CreateElectricalConnector(doc, getattr(ElectricalSystemType, cd['system']), ref)
+        if cd['domain'] == 'DomainCableTrayConduit':
+            return ConnectorElement.CreateConduitConnector(doc, ref)
+        return None
+
     def build_connectors(self):
         doc = self.doc
         for cd in self.D['connectors']:
             origin = X(cd['origin']); normal = X(cd['normal'])
             face = self.find_face(origin, normal, near=0.1)
             ref = face.Reference if face is not None else None
-            if face is not None:
-                pass
-            else:
+            made = None
+            if face is not None and self.PROBE_CONNECTOR:
+                # Revit puts a connector at a point of its own choosing on the face. If that is not where the
+                # original sits, the original was hosted differently: use a small hidden disk at the exact
+                # point, locked to that face so it still moves with it.
+                # (Made for real and deleted if wrong: rolling a sub-transaction back here breaks later references.)
+                try:
+                    made = self._new_connector(cd, ref)
+                    doc.Regenerate()
+                    if made is not None and made.Origin.DistanceTo(origin) > 0.002:
+                        doc.Delete(made.Id)
+                        doc.Regenerate()
+                        made = None
+                        ref = None
+                except Exception:
+                    made = None
+            if ref is None:
                 t = normal.CrossProduct(XYZ.BasisZ if abs(normal.Z) < 0.99 else XYZ.BasisX).Normalize()
                 u = normal.CrossProduct(t)
-                r = cd.get('radius') or (max(cd.get('width') or 0.2, cd.get('height') or 0.2) / 2.0)
+                r = cd.get('radius') or 0.0
+                if r <= 0:      # electrical connectors report -1
+                    w, h = cd.get('width') or 0.0, cd.get('height') or 0.0
+                    r = max(w, h) / 2.0 if max(w, h) > 0 else 0.1
                 spl = SketchPlane.Create(doc, Plane.CreateByOriginAndBasis(origin, t, u))
                 ca = CurveArray()
                 ca.Append(Arc.Create(origin, r, 0, math.pi, t, u))
@@ -921,18 +1033,26 @@ class Builder(object):
                         for f in g.Faces:
                             if isinstance(f, PlanarFace) and f.FaceNormal.DotProduct(normal) > 0.999:
                                 ref = f.Reference
-                self.report['limits'].append('connector at %s hosted on a hidden helper disk' % [round(v, 3) for v in cd['origin']])
+                locked = False
+                if face is not None and abs((origin - face.Origin).DotProduct(face.FaceNormal)) < 1e-4:
+                    for v in self.views():
+                        if abs(v.ViewDirection.DotProduct(normal)) > 0.01:
+                            continue
+                        st = DB.SubTransaction(doc); st.Start()
+                        try:
+                            al = doc.FamilyCreate.NewAlignment(v, face.Reference, ref)
+                            al.IsLocked = True
+                            doc.Regenerate()
+                            st.Commit()
+                            locked = True
+                            break
+                        except Exception:
+                            st.RollBack()
+                self.report['limits'].append('connector at %s hosted on a hidden helper disk%s' % (
+                    [round(v, 3) for v in cd['origin']], ' locked to the face behind it' if locked else ' (not locked: it will not move with the geometry)'))
             try:
-                if cd['domain'] == 'DomainPiping':
-                    ce = ConnectorElement.CreatePipeConnector(doc, getattr(PipeSystemType, cd['system'], PipeSystemType.Global), ref)
-                elif cd['domain'] == 'DomainHvac':
-                    ce = ConnectorElement.CreateDuctConnector(doc, getattr(DuctSystemType, cd['system'], DuctSystemType.Global),
-                                                              getattr(ConnectorProfileType, cd['shape']), ref)
-                elif cd['domain'] == 'DomainElectrical':
-                    ce = ConnectorElement.CreateElectricalConnector(doc, getattr(ElectricalSystemType, cd['system']), ref)
-                elif cd['domain'] == 'DomainCableTrayConduit':
-                    ce = ConnectorElement.CreateConduitConnector(doc, ref)
-                else:
+                ce = made if made is not None else self._new_connector(cd, ref)
+                if ce is None:
                     self.report['connectors_fail'].append('connector domain %s not supported' % cd['domain'])
                     continue
             except Exception as ex:

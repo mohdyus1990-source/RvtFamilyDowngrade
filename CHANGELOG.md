@@ -12,6 +12,10 @@
 - Every issue has a severity and a plain-English action. Each result lists what this version never checks.
 - Nested types are no longer swapped quietly; connector and instance value errors are no longer swallowed.
 - A rebuild never overwrites an earlier one (new folder `(2)`, `(3)`...).
+- Rebuilds equal (EQ) dimensions, Join / Cut Geometry, locks to faces of cut geometry; exact connector position;
+  built-in parameters matched by internal id; a family parameter whose name is taken by a built-in parameter of
+  the older Revit is created as `<name> (family)` with the same GUID.
+- Dimensions to reference lines are no longer made in a view that looks along the line.
 - Known limitations of 0.2.1 all still apply.
 
 ## 0.2.1 - in testing

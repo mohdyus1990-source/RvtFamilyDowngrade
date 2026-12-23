@@ -49,3 +49,29 @@ Bug found and fixed: `flex_repair` crashed on a sort (`'<' not supported between
 
 So 0.2.1 passed three families that have real defects. None of the four is usable as rebuilt yet.
 Not run yet: saved-file check through the button, Revit 2023, fixtures, flex test, connection test, result window.
+
+## Fix round - 23 Dec 2026 (Revit 2024.3, in memory, nothing saved)
+
+Root causes found on the four families and fixed:
+
+| Defect | Cause | Fix |
+|---|---|---|
+| Body grows to one side | Equal (EQ) dimensions were never rebuilt | EQ dimensions rebuilt; a lost one is FAIL |
+| Driving dimension blocks type change (SlotOnDepth) | Dimension to a reference line was made in a view that looks along the line | Such views are a last resort; the original dimension's plane is preferred |
+| Voids rebuilt but cutting nothing; joins lost | Join / Cut Geometry was never exported or rebuilt (hidden by the 1 % volume tolerance) | Exported and rebuilt with `CombineElements`; group count compared, mismatch is FAIL |
+| Connector at the wrong point | Revit centres a connector on its face; faces were uncut; some originals are hosted elsewhere | Faces found in joined geometry; if Revit's point is wrong, a hidden disk at the exact point, locked to the face |
+| Shared `Voltage` not created | Revit 2024 has a built-in parameter with that name | Created as `Voltage (family)` with the same GUID (WARNING); built-ins matched by internal id |
+| Nested logo off in height | Lock to a face of cut geometry was not exported | Faces of joined geometry exported as face references |
+| Crash in the type-switch repair; later locks failing | Sort bug; a rolled-back sub-transaction broke later references | Fixed |
+
+Result of the last run (join/cut groups typed in by hand for three packages, because Revit 2026 was closed;
+a real re-export is still needed):
+
+| Family | Result | Left |
+|---|---|---|
+| OS2 Controller | WARNING | review items only |
+| OS2 30,60,90A PSU | FAIL | 90A type only: conduit connector 0.28 ft from the original point on the same face (Revit 2024 picks a different point on that face) |
+| OS2 MCP | FAIL | STANDARD type refused by Revit (profile dimensions inside sketches cannot be rebuilt in 2024); the other two types match |
+| Standard AT12 | NOT CHECKED | needs the re-export |
+
+Offline logic tests: 76 of 76.

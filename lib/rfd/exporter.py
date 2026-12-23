@@ -125,6 +125,7 @@ class _Exporter(object):
             params.append({'name': p.Definition.Name, 'instance': bool(p.IsInstance), 'shared': bool(p.IsShared),
                            'guid': str(p.GUID) if p.IsShared else None, 'formula': p.Formula,
                            'reporting': bool(p.IsReporting), 'builtin': eid(p.Id) < 0,
+                           'bip': str(p.Definition.BuiltInParameter),
                            'spec': p.Definition.GetDataType().TypeId, 'group': p.Definition.GetGroupTypeId().TypeId,
                            'storage': str(p.StorageType), 'values': {}})
         for t in fm.Types:
@@ -354,9 +355,28 @@ class _Exporter(object):
                 d.update(fp)
             else:
                 d['t'] = 'other'
+        elif isinstance(e, GeomCombination):
+            # a face of solids that are joined or cut by a void: found again by its position
+            fp = self.face_plane(e, r)
+            if fp:
+                d['t'] = 'face'
+                d['combo'] = True
+                d.update(fp)
+            else:
+                d['t'] = 'other'
         else:
             d['t'] = 'other'
         return d
+
+    def combinations(self, data):
+        """Solids joined together and solids cut by voids (Join Geometry / Cut Geometry in the family editor)."""
+        out = []
+        for gc in FilteredElementCollector(self.doc).OfClass(GeomCombination):
+            ids = []
+            for m in gc.AllMembers:
+                ids.append(eid(m.Id))
+            out.append({'id': eid(gc.Id), 'members': ids})
+        data['combinations'] = out
 
     def nested(self, data):
         doc = self.doc
@@ -478,6 +498,7 @@ class _Exporter(object):
         self.parameters(data)
         self.ref_planes(data)
         self.forms(data)
+        self.combinations(data)
         self.curves(data)
         self.nested(data)
         self.connectors(data)

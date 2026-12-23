@@ -50,6 +50,7 @@ def build_family(app, D, pkg_dir, docs, target_doc=None, tweaks=None):
             b.build_params()
             b.build_ref_planes(create=False)
             b.build_forms()
+            b.build_combinations()
             b.build_ref_planes(create=True)
             b.build_ref_lines()
             b.build_free_curves()

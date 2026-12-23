@@ -26,7 +26,7 @@ def tp(vol=10.0, w=2.0):
             'nested': [{'family': 'Flange', 'type': 'Std', 'mirrored': False, 'origin': [1, 0, 0], 'bx': [1, 0, 0], 'bz': [0, 0, 1]}],
             'params': {'Width': w, 'Weight': 12.0}, 'texts': {'Model': 'A1'}}
 def fp():
-    return {'schema': 2, 'types_total': 2, 'types': {'A': tp(), 'B': tp(20.0, 4.0)},
+    return {'schema': 2, 'types_total': 2, 'combos': [2], 'types': {'A': tp(), 'B': tp(20.0, 4.0)},
             'param_facts': {'Model': {'instance': False, 'reporting': False, 'formula': None, 'shared': False, 'guid': None, 'builtin': False},
                             'Width': {'instance': False, 'reporting': False, 'formula': None, 'shared': False, 'guid': None, 'builtin': False},
                             'Weight': {'instance': False, 'reporting': False, 'formula': 'Width * 6', 'shared': True, 'guid': 'g-1', 'builtin': False}}}
@@ -121,9 +121,23 @@ case('driving value missing, parameter exists', 'FAIL', new=mod(lambda f: f['typ
 case('non-driving value missing', 'WARNING', new=mod(lambda f: f['types']['A']['params'].pop('Weight')))
 case('text value missing', 'WARNING', new=mod(lambda f: f['types']['A']['texts'].pop('Model')))
 case('value missing, facts unreadable', 'NOT CHECKED', new=mod(lambda f: (f['types']['A']['params'].pop('Width'), f.update(param_facts=None))))
-one = lambda nm: {'schema': 2, 'types_total': 1, 'types': {nm: tp()}, 'param_facts': fp()['param_facts']}
+one = lambda nm: {'schema': 2, 'types_total': 1, 'combos': [2], 'types': {nm: tp()}, 'param_facts': fp()['param_facts']}
 case('single type, wrong name', 'FAIL', ref=one('A'), new=one('Zzz'), expected={'types': 1, 'connectors': 1, 'nested': 1})
 case('source without named type', 'PASS', ref=one('(default)'), new=one('Tank'), expected={'types': 1, 'connectors': 1, 'nested': 1})
+# ---- live findings, 23 Dec
+case('void not cutting (join/cut group missing)', 'FAIL', new=mod(lambda f: f.update(combos=[])))
+case('join/cut not recorded in package', 'NOT CHECKED', ref=mod(lambda f: f.pop('combos')))
+case('join/cut failed while rebuilding', 'FAIL', combos_fail=['join/cut of forms [1, 2]: x'])
+case('centring (EQ) constraint lost', 'FAIL', constraints={'eq_lost': ['equal (EQ) dimension: reference not found']})
+def ren(f):
+    f['param_facts']['Weight (family)'] = f['param_facts'].pop('Weight')
+    for t in f['types'].values():
+        t['params']['Weight (family)'] = t['params'].pop('Weight')
+case('parameter renamed for a built-in clash', 'WARNING', new=mod(ren), param_rename={'Weight': 'Weight (family)'},
+     limits=['parameter "Weight" is named "Weight (family)"'])
+def bi(f, inst):
+    f['param_facts']['Default Elevation'] = {'instance': inst, 'reporting': False, 'formula': None, 'shared': False, 'guid': None, 'builtin': True}
+case('built-in instance/type set by template', 'WARNING', ref=mod(lambda f: bi(f, True)), new=mod(lambda f: bi(f, False)))
 
 bad = 0
 r = report(forms_fail=['Extrusion 1: x'])

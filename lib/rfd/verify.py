@@ -202,7 +202,14 @@ def fingerprint(doc, strict=False):
         facts = param_facts(doc)
     except Exception:
         facts = None
-    return {'types': res, 'types_total': len(types), 'param_facts': facts, 'schema': 2}
+    combos = []
+    try:
+        for gc in FilteredElementCollector(doc).OfClass(GeomCombination):
+            combos.append(gc.AllMembers.Size)
+        combos.sort()
+    except Exception:
+        combos = None
+    return {'types': res, 'types_total': len(types), 'param_facts': facts, 'combos': combos, 'schema': 2}
 
 
 def _close(a, b, rel, ab):
@@ -223,6 +230,10 @@ WORDING = {'PASS': 'All supported checks passed.',
 NEVER_CHECKED = ['materials and appearance', 'visibility by view and detail level', 'subcategories',
                  'symbolic lines and 2D detail', 'behaviour when connected to pipes, ducts or cables in a project',
                  'how each shape changes when a parameter is edited by hand (only the saved types are compared)']
+
+
+def old_schema_of(fp):
+    return fp.get('schema', 1) < 2
 
 
 def overall(results):
@@ -267,14 +278,23 @@ A_REVIEW = 'Open the rebuilt family and check this item by eye before using it.'
 A_EXPORT = 'Export the family again with the current version of the add-in, then rebuild.'
 
 
-def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None):
+def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None, prename=None):
     """Compare the measured source family with the rebuilt one, type by type.
     Returns (checked_types, checked_connectors). Problems go to `issues`, anything that could not be
     compared goes to `not_checked` - it is never counted as passed."""
     issues = [] if issues is None else issues
     not_checked = [] if not_checked is None else not_checked
     driving = set(driving or [])
+    prename = prename or {}
     rt, nt = ref.get('types') or {}, new.get('types') or {}
+    if 'combos' in ref:
+        if ref['combos'] is None or new.get('combos') is None:
+            not_checked.append('Joined and cut geometry could not be read.')
+        elif ref['combos'] != new['combos']:
+            _issue(issues, 'FAIL', 'Join / cut geometry differs: the original has %d group(s) of joined or void-cut solids, '
+                   'the rebuilt family has %d. A void may not be cutting.' % (len(ref['combos']), len(new['combos'])), A_GEOM)
+    elif not old_schema_of(ref):
+        not_checked.append('Joined and cut geometry: not recorded in this package. ' + A_EXPORT)
     names_new = list(nt.keys())
     checked = 0
     conn_checked = 0
@@ -381,7 +401,8 @@ def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None):
                         _issue(issues, 'FAIL', 'Type "%s": %s is rotated or mirrored differently.' % (shown, who), A_GEOM)
         # ---- parameter values
         nfacts = new.get('param_facts')
-        for p, v in r.get('params', {}).items():
+        for p0, v in r.get('params', {}).items():
+            p = prename.get(p0, p0)
             if p not in n.get('params', {}):
                 if nfacts is None:
                     not_checked.append('Type "%s": value of "%s" could not be read after the rebuild.' % (shown, p))
@@ -397,7 +418,8 @@ def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None):
                 _issue(issues, sev, 'Type "%s": parameter "%s" is %s, the original is %s%s.'
                        % (shown, p, round(w, 5), round(v, 5), ' (this parameter drives geometry)' if sev == 'FAIL' else ''),
                        A_PARAM if sev == 'FAIL' else A_REVIEW)
-        for p, v in (r.get('texts') or {}).items():
+        for p0, v in (r.get('texts') or {}).items():
+            p = prename.get(p0, p0)
             w = (n.get('texts') or {}).get(p)
             if w is None:
                 if (v or '') and (nfacts is None or p in nfacts):
@@ -407,7 +429,8 @@ def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None):
     # ---- parameters as such (once per family)
     rf, nf = ref.get('param_facts'), new.get('param_facts')
     if rf and nf:
-        for p, a in rf.items():
+        for p0, a in rf.items():
+            p = prename.get(p0, p0)
             b = nf.get(p)
             if b is None:
                 if a.get('builtin'):
@@ -426,7 +449,11 @@ def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None):
             elif a.get('guid') != b.get('guid') or a.get('shared') != b.get('shared'):
                 _issue(issues, 'FAIL', 'Parameter "%s": shared-parameter GUID differs (schedules and tags will not find it).' % p, A_PARAM)
             if a.get('instance') != b.get('instance'):
-                _issue(issues, 'FAIL', 'Parameter "%s" changed between instance and type.' % p, A_PARAM)
+                if a.get('builtin'):
+                    _issue(issues, 'WARNING', 'Built-in parameter "%s" is %s here, %s in the original (set by the older template).'
+                           % (p, 'instance' if b.get('instance') else 'type', 'instance' if a.get('instance') else 'type'), A_REVIEW)
+                else:
+                    _issue(issues, 'FAIL', 'Parameter "%s" changed between instance and type.' % p, A_PARAM)
             if a.get('reporting') != b.get('reporting'):
                 _issue(issues, 'FAIL', 'Parameter "%s": reporting setting differs.' % p, A_PARAM)
             fa = (a.get('formula') or '').replace(' ', '')
@@ -461,12 +488,14 @@ def verdict(report, ref, new, rename=None, note=None):
     elif not new or not new.get('types'):
         nc.append('The rebuilt family could not be measured.')
     else:
-        checked, conn_checked = compare(ref, new, rename, report.get('driving_params'), issues, nc)
+        checked, conn_checked = compare(ref, new, rename, report.get('driving_params'), issues, nc, report.get('param_rename'))
     # ---- losses recorded while rebuilding (these do not depend on the measurements)
     for m in report.get('forms_fail', []):
         _issue(issues, 'FAIL', 'A solid or void was not rebuilt: %s' % m, A_GEOM)
     for m in report.get('deleted_on_commit', []):
         _issue(issues, 'FAIL', 'Revit deleted rebuilt elements because they failed to regenerate: %s' % m, A_GEOM)
+    for m in report.get('combos_fail', []):
+        _issue(issues, 'FAIL', 'Join / cut not rebuilt: %s' % m, A_GEOM)
     for m in report.get('nested_fail', []):
         _issue(issues, 'FAIL', 'Nested family not placed: %s' % m, A_GEOM)
     if not report.get('nested_fail') and report.get('nested_ok', 0) < report.get('nested_total', 0):
@@ -490,6 +519,12 @@ def verdict(report, ref, new, rename=None, note=None):
     fx = report.get('flex') or {}
     for m in c.get('driving_lost', []):
         _issue(issues, 'FAIL', 'Driving dimension not rebuilt: %s' % m, A_DRIVE)
+    for m in c.get('eq_lost', []):
+        _issue(issues, 'FAIL', 'Centring constraint not rebuilt: %s' % m,
+               'The shape will grow to one side instead of staying centred. Add the EQ dimension again in the family editor.')
+    for m in fx.get('eq_removed', []):
+        _issue(issues, 'FAIL', 'Centring (EQ) constraint removed so the types could switch: %s' % m,
+               'The shape will grow to one side instead of staying centred. Add the EQ dimension again in the family editor.')
     for m in fx.get('driving_removed', []):
         _issue(issues, 'FAIL', 'Driving dimension removed so the types could switch: %s' % m, A_DRIVE)
     for m in fx.get('types_refused', []):

@@ -47,6 +47,9 @@ def resolve(b, r):
             return lst[r['index']]
         return None
     if t == 'face':
+        if r.get('combo'):
+            f = b.find_face(X(r['origin']), X(r['normal']), None, tol=1e-4)
+            return f.Reference if f is not None else None
         el = b.form_map.get(r['elem_id'])
         if el is None:
             return None
@@ -76,24 +79,46 @@ def _normal_of(b, r):
 
 
 def _views_for(b, dim):
-    out = []
-    if dim.get('view'):
-        for v in b.views():
-            if v.Name == dim['view'] and (not dim.get('view_type') or str(v.ViewType) == dim['view_type']):
-                out.append(v)
+    """Views to try, best first. A dimension to a reference line made in a view that looks along that line
+    (the line is seen as a point) is created without error but can then block every type change, so those
+    views are tried last. Among the rest, the view the original dimension lay in comes first."""
+    dirs = []
+    for r in dim['refs']:
+        if r.get('t') == 'refline' and r.get('elem_id') in b.rl_map:
+            try:
+                c = b.rl_map[r['elem_id']].GeometryCurve
+                dirs.append((c.GetEndPoint(1) - c.GetEndPoint(0)).Normalize())
+            except Exception:
+                pass
     n = None
     for r in dim['refs']:
         n = n or _normal_of(b, r)
+    c = dim.get('curve') or {}
+    pt = c.get('origin') or c.get('p0') or c.get('center')
+    pt = X(pt) if pt else None
+    ddir = X(c['dir']) if c.get('dir') else None
+    scored = []
+    k = 0
     for v in b.views():
-        if v in out:
-            continue
-        if n is not None and abs(v.ViewDirection.DotProduct(n)) > 0.01:
-            continue
-        out.append(v)
-    for v in b.views():
-        if v not in out:
-            out.append(v)
-    return out
+        vd = v.ViewDirection
+        score = 0.0
+        if any(abs(d.DotProduct(vd)) > 0.99 for d in dirs):
+            score += 5000.0     # last resort: only when no other view can hold the dimension
+        if not (dim.get('view') and v.Name == dim['view'] and (not dim.get('view_type') or str(v.ViewType) == dim['view_type'])):
+            score += 1000.0
+        if n is not None and abs(vd.DotProduct(n)) > 0.01:
+            score += 100.0
+        if ddir is not None and abs(vd.DotProduct(ddir)) > 0.01:
+            score += 100.0
+        if pt is not None:
+            try:
+                score += min(abs((pt - v.Origin).DotProduct(vd)), 50.0)
+            except Exception:
+                pass
+        scored.append((score, k, v))
+        k += 1
+    scored.sort(key=lambda t: (t[0], t[1]))
+    return [t[2] for t in scored]
 
 
 def _dim_line(dim):
@@ -190,18 +215,21 @@ def _record(b, el, labelled, converted=False):
             try:
                 name = el.FamilyLabel.Definition.Name
             except Exception:
-                name = '?'
+                name = 'EQ centring dimension'
         b.created_constraints.append((eid(el.Id), name if labelled else False, refs, converted))
+        b.created_src[eid(el.Id)] = getattr(b, '_cur_dim', None)
     except Exception:
         pass
 
 
 def rebuild(b):
     b.created_constraints = []
+    b.created_src = {}
     rep = {'locks_ok': 0, 'dims_ok': 0, 'labels_ok': 0, 'angles_ok': 0, 'sketch_skipped': 0, 'other_skipped': 0, 'failed': [],
            # driving_lost: labelled dimensions (a parameter drove the geometry) that were not rebuilt -> FAIL
            # locks_lost: locked, unlabelled constraints that were not rebuilt -> WARNING
-           'driving_lost': [], 'locks_lost': 0}
+           # eq_lost: equal (EQ) dimensions, which keep geometry centred -> FAIL
+           'driving_lost': [], 'locks_lost': 0, 'eq_lost': [], 'eq_ok': 0}
     doc = b.doc
     fc = doc.FamilyCreate
     fm = b.fm
@@ -209,21 +237,28 @@ def rebuild(b):
     # locks first, labelled dimensions last
     order = []
     for d in dims:
-        if not d.get('label'):
+        if not d.get('label') and str(d.get('equal')) != 'True':
+            order.append(d)
+    for d in dims:
+        if not d.get('label') and str(d.get('equal')) == 'True':
             order.append(d)
     for d in dims:
         if d.get('label'):
             order.append(d)
     for dim in order:
+        b._cur_dim = dim.get('id')
         converted = False
+        is_eq = str(dim.get('equal')) == 'True'
         kinds = []
         for r in dim['refs']:
             kinds.append(r.get('t'))
         if 'sketch' in kinds:
-            conv = _convert_sketch_refs(b, dim) if (dim.get('locked') or dim.get('label')) else None
+            conv = _convert_sketch_refs(b, dim) if (dim.get('locked') or dim.get('label') or is_eq) else None
             if conv is None or kinds.count('sketch') == len(kinds):
                 rep['sketch_skipped'] += 1
-                if dim.get('label'):
+                if is_eq:
+                    rep['eq_lost'].append('equal (EQ) dimension inside a sketch')
+                elif dim.get('label'):
                     rep['driving_lost'].append('%s (dimension inside a sketch)' % dim['label'])
                 elif dim.get('locked'):
                     rep['locks_lost'] += 1
@@ -239,16 +274,18 @@ def rebuild(b):
                 bad = True
         if bad or len(kinds) < 2:
             rep['other_skipped'] += 1
-            if dim.get('label'):
+            if is_eq:
+                rep['eq_lost'].append('equal (EQ) dimension: reference kind not supported (%s)' % kinds)
+            elif dim.get('label'):
                 rep['driving_lost'].append('%s (reference kind not supported: %s)' % (dim['label'], kinds))
             elif dim.get('locked'):
                 rep['locks_lost'] += 1
             continue
         same_form = kinds.count('face') == len(kinds)
-        if same_form and not dim.get('label') and not dim.get('locked'):
+        if same_form and not dim.get('label') and not dim.get('locked') and not is_eq:
             rep['other_skipped'] += 1
             continue
-        if not dim.get('label') and not dim.get('locked'):
+        if not dim.get('label') and not dim.get('locked') and not is_eq:
             # an ordinary unlocked, unlabelled dimension only documents the geometry - nothing to rebuild
             rep['other_skipped'] += 1
             continue
@@ -256,12 +293,12 @@ def rebuild(b):
         for r in dim['refs']:
             if _new_id(b, r) not in getattr(b, 'template_ids', set()):
                 tmpl = False
-        if tmpl and not dim.get('label'):
+        if tmpl and not dim.get('label') and not is_eq:
             rep.setdefault('template_skipped', 0)
             rep['template_skipped'] += 1
             continue
         if b.D.get('template_host_forms_skipped') and any(
-                r.get('t') == 'face' and r.get('elem_id') not in b.form_data for r in dim['refs']):
+                r.get('t') == 'face' and not r.get('combo') and r.get('elem_id') not in b.form_data for r in dim['refs']):
             # tied to the face-based template's stand-in host, which the older template brings itself
             rep.setdefault('template_skipped', 0)
             rep['template_skipped'] += 1
@@ -271,7 +308,9 @@ def rebuild(b):
             refs.append(resolve(b, r))
         if None in refs:
             rep['failed'].append('%s %s: reference not found (%s)' % (dim['class'], dim.get('label') or 'lock', kinds))
-            if dim.get('label'):
+            if is_eq:
+                rep['eq_lost'].append('equal (EQ) dimension: reference not found (%s)' % kinds)
+            elif dim.get('label'):
                 rep['driving_lost'].append('%s (reference not found)' % dim['label'])
             else:
                 rep['locks_lost'] += 1
@@ -334,6 +373,8 @@ def rebuild(b):
                     for r in refs:
                         ra.Append(r)
                     dm = fc.NewDimension(v, ln, ra)
+                    if is_eq:
+                        dm.AreSegmentsEqual = True      # keeps the geometry centred, as in the original
                     if label is not None:
                         dm.FamilyLabel = label
                     elif dim.get('locked') and dm.NumberOfSegments == 0:
@@ -341,10 +382,9 @@ def rebuild(b):
                     return dm
                 res, err = _try(b, mk)
                 if res is not None:
-                    _record(b, res, label is not None, converted)
-                    if dim.get('equal') == 'True':
-                        rep.setdefault('eq_not_rebuilt', 0)
-                        rep['eq_not_rebuilt'] += 1
+                    _record(b, res, label is not None or is_eq, converted)
+                    if is_eq:
+                        rep['eq_ok'] += 1
                     rep['dims_ok'] += 1; done = True
                     if label is not None:
                         rep['labels_ok'] += 1
@@ -354,7 +394,9 @@ def rebuild(b):
                 break
         if not done:
             rep['failed'].append('%s %s: %s' % (dim['class'], dim.get('label') or ('lock' if dim.get('locked') else ''), err))
-            if dim.get('label'):
+            if is_eq:
+                rep['eq_lost'].append('equal (EQ) dimension: %s' % err)
+            elif dim.get('label'):
                 rep['driving_lost'].append('%s (%s)' % (dim['label'], err))
             else:
                 rep['locks_lost'] += 1
@@ -375,6 +417,18 @@ def _switch_all(b):
         if err:
             return ft.Name, h.failing, err
     return None
+
+
+def _switch_one(b, tname):
+    for ft in list(b.fm.Types):
+        if ft.Name == tname:
+            def fn(ft=ft):
+                b.fm.CurrentType = ft
+                b.doc.Regenerate()
+                return True
+            res, err = txn.run(b.doc, 'RFD flex test', fn, txn.RollbackOnError())
+            return err
+    return 'type not found'
 
 
 def flex_repair(b, max_steps=40):
@@ -400,9 +454,27 @@ def flex_repair(b, max_steps=40):
             if hit:
                 cands.append((not conv, labelled, cid))
         if not cands:
-            notes.append('type "%s" cannot be switched to: %s' % (tname, err))
-            b.flex['types_refused'].append('%s: %s' % (tname, err))
-            break
+            # Revit did not name a rebuilt lock. Try each unlabelled lock in turn (inside a group that is
+            # rolled back) and keep the first one whose removal lets this type switch.
+            found = None
+            pool = [c for c in reversed(created) if not c[1] and b.doc.GetElement(ElementId(c[0])) is not None]
+            pool.sort(key=lambda c: not c[3])
+            for cid, labelled, refs, conv in pool:
+                tg = DB.TransactionGroup(b.doc, 'RFD lock trial')
+                tg.Start()
+                try:
+                    txn.run(b.doc, 'RFD trial', lambda cid=cid: b.doc.Delete(ElementId(cid)) and True)
+                    ok = _switch_one(b, tname) is None
+                finally:
+                    tg.RollBack()
+                if ok:
+                    found = cid
+                    break
+            if found is None:
+                notes.append('type "%s" cannot be switched to: %s' % (tname, err))
+                b.flex['types_refused'].append('%s: %s' % (tname, err))
+                break
+            cands = [(True, False, found)]
         # locks rebuilt from sketch lines first, then other unlabelled locks, labelled dimensions last
         cands.sort(key=lambda t: (t[0], bool(t[1])))     # t[1] is False or the label name
         _, labelled, cid = cands[0]
