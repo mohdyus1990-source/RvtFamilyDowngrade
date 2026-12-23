@@ -418,7 +418,12 @@ def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None):
             if 'error' in a or 'error' in b:
                 not_checked.append('Parameter "%s" could not be read.' % p)
                 continue
-            if a.get('guid') != b.get('guid') or a.get('shared') != b.get('shared'):
+            if a.get('shared') and not b.get('shared') and b.get('builtin'):
+                _issue(issues, 'FAIL', 'Shared parameter "%s" was not created: the older Revit template already has a built-in '
+                       'parameter with this name, so its values went into the built-in one.' % p,
+                       'Schedules and tags that use the shared parameter will be empty. Rename is not possible; '
+                       'tell the people who schedule this family, or keep it in the newer Revit.')
+            elif a.get('guid') != b.get('guid') or a.get('shared') != b.get('shared'):
                 _issue(issues, 'FAIL', 'Parameter "%s": shared-parameter GUID differs (schedules and tags will not find it).' % p, A_PARAM)
             if a.get('instance') != b.get('instance'):
                 _issue(issues, 'FAIL', 'Parameter "%s" changed between instance and type.' % p, A_PARAM)

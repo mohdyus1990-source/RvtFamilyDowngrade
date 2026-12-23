@@ -404,7 +404,7 @@ def flex_repair(b, max_steps=40):
             b.flex['types_refused'].append('%s: %s' % (tname, err))
             break
         # locks rebuilt from sketch lines first, then other unlabelled locks, labelled dimensions last
-        cands.sort(key=lambda t: (t[0], t[1]))
+        cands.sort(key=lambda t: (t[0], bool(t[1])))     # t[1] is False or the label name
         _, labelled, cid = cands[0]
         res, e2 = txn.run(b.doc, 'RFD remove lock', lambda cid=cid: b.doc.Delete(ElementId(cid)))
         created = [c for c in created if c[0] != cid]
