@@ -116,16 +116,17 @@ step. It was unreported before.
 # Response to the independent review of 24 Dec 2026 (third)
 
 The hold is accepted. The three blockers and both coverage gaps are fixed. Offline: `tests/test_verdict.py` 119 of
-119, `tests/test_repair.py` 30 of 30. These fixes have not yet been re-run in Revit: a result window was open in
-Revit 2024 and blocked the run. The table says so per row.
+119, `tests/test_repair.py` 30 of 30. The four test families were then re-run in Revit 2024.3 with this code (in memory, schema 3 export): all four
+WARNING, same counts as before. That run exercises the code paths but none of these defects occurs in those
+families, so the last column says whether the specific case has been seen live.
 
-| Finding | Fix | Regression | Run in Revit |
+| Finding | Fix | Regression | Case seen live |
 |---|---|---|---|
 | 1 A loss found before the join was dropped from the final report | Losses are kept on the builder, one per rebuilt id (`loss_log`), and written into every report passed to `audit`, once per report. Success counts are reduced by each loss | The reviewer's test, plus an EQ case and a plain-lock case, in `tests/test_repair.py` | no |
 | 2 Connector fallback reused another parameter's formula | `size_formula_matches`: the exported formula must be exactly this parameter times or divided by two, name matched as written. Otherwise a dedicated parameter and formula are generated | three `connector link:` cases against the production function | no (no pipe family) |
 | 3 Formula comparison ignored spaces in quoted text and names | `norm_formula` drops spacing around operators only; quoted text and spaces inside a name are kept | cases prefixed `8` | no |
 | Gap: schema 3 type without read-error fields, or a newer schema | Each measured type must carry `unread_params` and `geom_unread`; a schema newer than this build is NOT CHECKED | cases prefixed `9` | no |
-| Gap: unset in the original, value after rebuild | Compared in both directions: FAIL for a driver, WARNING otherwise | two cases prefixed `9` | no |
+| Gap: unset in the original, value after rebuild | Compared in both directions: FAIL for a driver, WARNING otherwise | two cases prefixed `9` | yes: PSU, built-in "Feed Through Lugs" is -1 from the older template, unset in the original (WARNING) |
 
 ## The other report in the local test folder
 
