@@ -1,118 +1,92 @@
-# RvtFamilyDowngrade 0.2.2 - review request
+# RvtFamilyDowngrade 0.2.2 - release candidate, review request
 
-Date: 24 Dec 2026. Branch `v0.2.2`, head is the commit that carries this file. Baseline: `main` at `85bd1ea` (0.2.1).
-`main` is not changed. Nothing is released.
+Date: 24 Dec 2026. Branch `v0.2.2`; the head is the commit that carries this file. Baseline: `main` at `85bd1ea`
+(0.2.1). `main` is not changed. Nothing is released.
+
+This replaces the first review request. The history of the three earlier reviews and what was done about each
+is in `CODEX_RESPONSE_v022.md`.
 
 ## What to decide
 
-Is 0.2.2 safe to merge and release as "Verified Downgrade"? The brief's rule was: preserving parametric
+Is 0.2.2 safe to merge and release as "Verified Downgrade"? The rule from the brief: preserving parametric
 behaviour matters more than making the conversion look successful, and nothing untested may show as passed.
 
 ## What the add-in does
 
 A Revit family cannot be saved to an older version. The add-in exports a family from the newer Revit to a
-version-neutral package (JSON), then rebuilds it with the Revit API in the older Revit. 0.2.2 adds a check that
-compares the rebuilt family with measurements taken from the original, and reports PASS, WARNING, FAIL or
-NOT CHECKED.
+version-neutral package, rebuilds it with the Revit API in the older Revit, then compares the rebuilt family with
+measurements taken from the original and reports PASS, WARNING, FAIL or NOT CHECKED.
 
-## Scope of the change
+## Changes since the third review (`8596f14`)
 
-`git diff 85bd1ea..v0.2.2`: 11 files, +1396 / -149.
+Found by running a fifth family, outside the four manufacturer families, through the real Export and Rebuild
+buttons. It is a private project family and is not in this repository; three of its nested families are generic
+(a stock weld-neck flange with a lookup table, a chain made with a parametric array, and two plain assemblies).
 
-| File | Lines | What changed |
-|---|---|---|
-| `lib/rfd/verify.py` | 599 | Rewritten. Measurement, comparison, verdict, wording |
-| `lib/rfd/constraints.py` | 705 | Constraint rebuild order, profile-curve locks, automatic dimensions, repair |
-| `lib/rfd/builder.py` | 1146 | Parameters, join/cut, connectors, late planes, reference order |
-| `lib/rfd/exporter.py` | 629 | Join/cut groups, built-in parameter ids, faces of joined geometry |
-| `lib/rfd/package.py` | 241 | Build order, no overwrite, reopen saved file to check it |
-| `tests/test_verdict.py` | 168 | Offline verdict tests with stubbed Revit modules |
-
-## Verdict rules (verify.py)
-
-- Order: FAIL > NOT CHECKED > WARNING > PASS. A family where nothing could be tested is never PASS.
-- FAIL: missing or refused type, volume or size change, form not rebuilt, any connector difference, missing
-  parameter, changed shared GUID, lost formula, lost driving dimension, lost EQ dimension, wrong nested family.
-- WARNING: lost plain lock, things rebuilt a different way, built-in parameter the older template lacks.
-- NOT CHECKED: a value that could not be read on either side, a package from an older exporter, a crashed check.
-- Tolerances: volume 1 % or 0.001 ft3, size 0.5 % or 0.005 ft, parameters 0.1 %.
-
-## Fixes in this branch, with root cause
-
-| # | Symptom | Root cause | Fix | Where |
+| # | Defect found | Root cause | Fix | Test |
 |---|---|---|---|---|
-| 1 | Body grows to one side | EQ dimensions were not rebuilt | Rebuilt; a lost one is FAIL | `constraints.rebuild` |
-| 2 | Voids cut nothing | Join/Cut Geometry not exported or rebuilt | `CombineElements` per exported group; group count compared | `exporter.combinations`, `builder.build_combinations` |
-| 3 | Connector at the wrong point | Revit puts a face-hosted connector at its own point on the face | If the point is off by more than 0.002 ft: hidden disk at the exact point, locked to the face | `builder.build_connectors` |
-| 4 | Shared `Voltage` not created | Revit 2024 has a built-in with that name | Created as `Voltage (family)`, same GUID, reported | `builder.build_params` |
-| 5 | A type is refused after rebuild | Revit tied free ends of reference lines to a plane that a parameter moves (automatic sketch dimensions) | Original's automatic dimensions rebuilt as plain unlocked dimensions; parameter-driven unnamed planes made after other locks | `constraints._is_auto`, `_plain_dim`, `builder.late_planes` |
-| 6 | Curved profile does not follow its parameter | Only straight profile lines were locked, through the side face | Locks and dimensions made on the profile curve itself; side face is the fallback | `constraints._direct_sketch`, `_sketch_curve` |
-| 7 | Arc lock made but not holding | Made in a view that sees the arc edge-on | Arcs only in a view that looks straight at their plane | `constraints._views_for` |
-| 8 | Dimension blocks type change | Dimension to a reference line made in a view that looks along the line | Such views are last resort | `constraints._views_for` |
-| 9 | Later locks fail after a connector probe | Rolled-back sub-transaction left invalid references | Create for real, then delete | `builder.build_connectors` |
+| A | Lookup-driven parameters wrong after rebuild (some at their default, two at zero) | Formulas were set in package order. Revit works a formula out when it is set and does not revisit one set earlier | Formulas are set after the formulas they read (`Builder.formulas_in_order`) | `tests/test_repair.py`, three `formulas:` cases; live on the flange |
+| B | Sweep and swept blend did not follow their length parameters | The original locks the ends of the picked path lines to reference planes. The rebuilt sweep has its own path sketch, and those references were not resolved | A curve reference with no owning form is looked up in the rebuilt path sketches and free lines (`_sketch_curves`) | live on the flange: 4 path locks rebuilt, size now matches |
+| C | Radius parameters did not drive round profiles | Radius dimensions were not handled. A profile circle is also stored by Revit as two half arcs | `_radial`: a labelled radius dimension on each half arc, all or nothing | live on the flange: 3 radius labels rebuilt |
+| D | A revolved body came out 0.4 % larger; a chain of sweeps came out wider | The stand-in dimensions for automatic sketch dimensions (second review, design question 1) were also being made on profile curves, and there they moved geometry | Stand-ins are made only on reference-line ends, which is the case they were introduced for (`_is_auto`) | live: both bodies now match |
+| E | A parametric array was reported only as a review item | The array is rebuilt as fixed copies; its count no longer follows the parameter | The exporter records each array's driving parameter. A driven array is FAIL; an unknown one is NOT CHECKED; constraints between array members are counted once with the array | `tests/test_verdict.py`, three array cases; live on the chain |
 
-## Test evidence
+D matters beyond this family: it withdraws part of an earlier fix because that part was wrong.
 
-Offline: `python3 tests/test_verdict.py` gives 79 of 79.
+## Evidence
 
-Live, 24 Dec: fresh export from Revit 2026.4 with the final exporter (real join/cut groups, nothing typed in by
-hand), rebuilt in Revit 2024.3, in memory, nothing saved.
+Offline: `tests/test_verdict.py` 122 of 122, `tests/test_repair.py` 33 of 33.
 
-| Family | 0.2.1 | 0.2.2 | Types | Connectors | Join/cut groups | Locks removed by repair |
-|---|---|---|---|---|---|---|
-| OS2 Controller | WARN (wrongly) | WARNING | 3 of 3 | 3 of 3 | 3 of 3 | 0 |
-| OS2 30,60,90A PSU | WARN (wrongly) | WARNING | 4 of 4 | 8 of 8 | 1 of 1 | 0 |
-| OS2 MCP | FAIL | WARNING | 3 of 3 | 3 of 3 | 1 of 1 | 0 |
-| Standard AT12 | WARN (wrongly) | WARNING | 1 of 1 | none | 17 of 17 | 0 |
+Live, 24 Dec, export Revit 2026.4 (schema 3), rebuild Revit 2024.3, in memory, nothing saved, this code:
 
-One checker fault found and fixed in this run: AT12 showed FAIL for join/cut although volume matched
-(0.024990 against 0.024991 ft3). A profile with separate loops is rebuilt as one form per loop, so a group had 13
-members against 11. The builder now records how many forms were split (`combo_split`) and the comparison accepts
-exactly that difference as WARNING. Any other difference in group sizes is still FAIL. Three offline cases added.
-The three OS2 families were run before this change; it only acts where a form is split.
+| Family | Result | Types | Connectors | Note |
+|---|---|---|---|---|
+| OS2 Controller | WARNING | 3 of 3 | 3 of 3 | |
+| OS2 30,60,90A PSU | WARNING | 4 of 4 | 8 of 8 | |
+| OS2 MCP | WARNING | 3 of 3 | 3 of 3 | |
+| Standard AT12 | WARNING | 1 of 1 | none | |
+| Private family, master | WARNING | 1 of 1 | 2 of 2 | was FAIL before A to D |
+| its flange (lookup table, sweep, swept blend, pipe connectors) | WARNING | 1 of 1 | 2 of 2 | was FAIL; first pipe-connector family tested |
+| its chain (parametric array) | FAIL | 1 of 1 | none | geometry now matches; FAIL is the array, by design (E) |
+| its two plain assemblies | WARNING | 1 of 1 each | none | |
 
-## Limits of this evidence - please weigh these
+The save path has run once through the Rebuild button, by the owner, on an earlier commit of this branch
+(documents saved, reopened and checked, reports written). The result window appeared. Its three buttons have
+not been clicked.
 
-1. AT12 has one type and no connectors, so its check is thin: volume, size, parameters, nested, join/cut.
-2. Every rebuild test ran in memory. The save path through the Rebuild button (new folder, no overwrite, reopen
-   and re-check) has not been run with 0.2.2.
-3. Four families, one manufacturer, all Electrical Equipment. No pipe or duct connectors were tested, so the
-   flow-direction read (`RBS_PIPE_FLOW_DIRECTION_PARAM`, `RBS_DUCT_FLOW_DIRECTION_PARAM`) is unconfirmed.
-4. Revit 2023 and 2025 are untested as targets.
-5. No family reaches PASS. Each has warnings the user must check by eye.
-6. OS2 MCP: 6 locks end on an element kind the exporter labels `other` and are not rebuilt (WARNING).
-7. Not built yet from the brief: per-parameter flex test with rollback, connection test in a disposable project,
-   the result window (stages, counts, three buttons), synthetic fixture families with planted defects.
+## Limits of this evidence
 
-## Points where I am least sure
+1. In-memory runs only for the table above. One real save, on an earlier commit.
+2. Five root families. The private one cannot be shared, so D and E are not reproducible from this repository
+   alone. A public fixture with a lookup table, a sweep with a picked path, and an array is needed.
+3. No per-parameter flex test: only the saved types are compared. A family whose types all match can still fail
+   to follow a value typed by hand.
+4. No connection test in a project. Flow direction was read on one pipe family only.
+5. Target Revit 2024.3 only. Source 2026.4 only.
+6. Arrays, model text, locks to a face inside a nested family, and most dimensions inside sketches are not
+   rebuilt. Each is reported; none is silent.
 
-1. **Plain dimensions standing in for automatic ones (fix 5).** They are real dimension elements the original
-   did not have as such. When made before a label, they stopped the label from being set on AT12. The code now
-   removes them all, makes the failed constraint, and makes them again (`rebuild`, `autos_made` / `retried`).
-   Is this retry sound, or does it hide a real conflict?
-2. **`late_planes` rule.** A plane is "late" if it is unnamed, not a nested host, and a labelled dimension ends
-   on it, plus unnamed planes locked onto those. Derived from one family. Could it delay a plane that a sketch
-   or lock needs earlier?
-3. **Automatic dimension detection.** `_is_auto` treats a dimension with no view, no lock, no label and two
-   references as Revit's automatic sketch dimension. Is "no owner view" a safe test?
-4. **Volume tolerance of 1 %.** It hid a missing cut in 0.2.1. Join/cut group count is now compared, but a thin
-   form could still slip under 1 %.
-5. **Connector helper disk (fix 3).** It adds hidden geometry the original does not have. Reported as WARNING.
-   Should it be FAIL until checked in a project?
-6. **`flex_repair`.** It deletes locks until every type switches. Deletions are reported, and a removed driving
-   dimension is FAIL, but a removed plain lock is only WARNING. Right severity?
-7. **`combo_split` allowance.** Is accepting a larger join/cut group when forms were split too lenient?
-8. **Offline tests** cover the verdict logic only. No test covers `constraints.py` or `builder.py`; those were
-   only exercised live.
+## Points where review would help most
+
+1. **D.** Stand-in dimensions are now limited to reference-line ends. Is there still a case where they can move
+   geometry? Should they be verified after creation by re-measuring the family?
+2. **C.** Two labelled radius dimensions on the two halves of one circle. Is "all or nothing" enough, or can the
+   halves drift apart under a flex?
+3. **A.** `formula_refs` finds parameter names by longest match outside quotes. A parameter whose name is a
+   number or contains an operator character would be missed.
+4. **E.** A driven array is FAIL even when the family is otherwise exact. Right severity for a nested, decorative
+   part, or should the parent's verdict treat a nested FAIL differently?
+5. **Order of build.** Constraints whose face is removed by a join are made before the join; everything else
+   after. Is there a case where a constraint made before the join binds to the wrong face of two coincident ones?
 
 ## How to check
 
-- Read `docs_v022_PLAN.md` (the 20 false-PASS paths found in 0.2.1) and `TEST_REPORT_v022.md` (run history).
-- Run `python3 tests/test_verdict.py`.
-- Review order suggested: `verify.py` `compare` and `verdict`, then `constraints.rebuild`, then
-  `builder.build_connectors` and `late_planes`.
+- `python3 tests/test_verdict.py` and `python3 tests/test_repair.py`.
+- Read order: `verify.compare` and `verify.verdict`; `constraints.rebuild`, `_direct_sketch`, `_radial`, `audit`,
+  `flex_repair`; `builder.formulas_in_order`, `build_connectors`, `late_planes`; `package.build_family`.
 
 ## My own rating
 
-Core rebuild and check: about 8 of 10. As a release: 7 of 10, because of limits 2, 3 and 7.
-I would not merge until one real save through the Rebuild button is done.
+Rebuild and check: about 8 of 10. As a release: 7 of 10. I would merge after: a clean review, one more real
+save with the buttons clicked, and a public fixture for D and E. I would state the supported path as
+"Revit 2026 to Revit 2024" only.
