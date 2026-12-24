@@ -455,12 +455,20 @@ class Builder(object):
         """Places where a formula could be read two ways: text that spells a parameter name containing an
         operator ("Gross-Net") without brackets. Revit writes such a name in brackets, so the text is read as
         an expression; it is reported so a wrong order of formulas is not silent."""
-        names = [n for n in getattr(self, 'src_param_names', ()) if not _bare_ok(n)]
+        names = [n for n in getattr(self, 'src_param_names', ()) if any(ch in _OPS for ch in n)]
         out = []
-        plain = ''.join(t for k, t, n in formula_tokens(f, ()) if k not in ('quote', 'bracket'))
+        # text outside quotes, brackets and numbers; a name counts only as a whole word
+        plain = ''.join(t if k not in ('quote', 'bracket', 'number') else '\x00' for k, t, n in formula_tokens(f, ()))
+        wordch = lambda ch: ch.isalnum() or ch == '_'
         for n in names:
-            if n in plain:
-                out.append(n)
+            i = plain.find(n)
+            while i >= 0:
+                before = i == 0 or not wordch(plain[i - 1])
+                after = i + len(n) == len(plain) or not wordch(plain[i + len(n)])
+                if before and after:
+                    out.append(n)
+                    break
+                i = plain.find(n, i + 1)
         return out
 
     def formulas_in_order(self):
@@ -702,8 +710,15 @@ class Builder(object):
         styles = {}
         for gs in FilteredElementCollector(self.doc).OfClass(GraphicsStyle):
             styles[gs.Name] = gs
+        # The element that is the picked path of a sweep is rebuilt as that sweep's path sketch. Rebuilding
+        # it as a model line too would put a second, unconstrained line at the same place.
+        path_ids = set()
+        for fd in self.D.get('forms', []):
+            path_ids.update(fd.get('path_src') or [])
         for fc in self.D.get('free_curves', []):
             if (fc.get('line_style') or '').startswith('<'):
+                continue
+            if fc.get('id') in path_ids:
                 continue
             st = DB.SubTransaction(self.doc); st.Start()
             try:

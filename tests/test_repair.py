@@ -260,6 +260,7 @@ check('formula: the parameter named "2" in brackets is one', T.formula_refs('Flo
 check('formula: Gross-Net read the same with and without spaces', T.formula_refs('Gross-Net') == {'Gross', 'Net'} == T.formula_refs('Gross - Net'))
 check('formula: [Gross-Net] is the one parameter', T.formula_refs('[Gross-Net] * 2') == {'Gross-Net'})
 check('formula: the two readings of Gross-Net are flagged', T.formula_doubts('Gross-Net') == ['Gross-Net'] and not T.formula_doubts('[Gross-Net]') and not T.formula_doubts('Gross - Net'))
+check('formula: a parameter named "2" raises no doubt about a plain number', T.formula_doubts('Flow / 2') == [] and T.formula_doubts('Flow / 2 + Gross-Net') == ['Gross-Net'])
 check('formula: renaming follows the same reading', T._formula_for_here('Gross-Net')[0] == 'Gross-[Net (family)]')
 check('formula: a unit after a number is not a parameter', T.formula_refs('if(Flow > 0 V, 1, 2)') == {'Flow'} and T.formula_refs('V * 2') == {'V'})
 check('formula: an inch mark does not start quoted text', T.formula_refs('Flow + 6" + Net') == {'Flow', 'Net'})

@@ -58,11 +58,14 @@ def alive_count(b):
 
 
 def _void_face(b, r):
-    """A face that a cut leaves on a solid is a face of the void, seen from the other side."""
+    """A face that a cut leaves on a solid is a face of the void, seen from the other side. Only the voids of
+    the join / cut group the face belonged to are searched (every void when the package does not say), and
+    two voids with a face at that place mean no answer."""
     o = X(r['origin']); n = X(r['normal'])
     opt = Options(); opt.ComputeReferences = True
-    best = None
-    for el in (b.form_map or {}).values():
+    group = _combo_forms(b, r)
+    hits = []
+    for el in (group if group is not None else list((b.form_map or {}).values())):
         try:
             if el.IsSolid:
                 continue
@@ -79,24 +82,44 @@ def _void_face(b, r):
                     continue
                 ir = f.Project(o)
                 lat = ir.Distance if ir is not None else 1e3
-                if lat < 1e-3 and (best is None or lat < best[0]):
-                    best = (lat, f)
-    return best[1] if best is not None else None
+                if lat < 1e-3:
+                    hits.append(f)
+    if len(hits) > 1:
+        _note(b, 'face', '%d void faces lie at the same place, so which one a constraint belongs to is not known' % len(hits))
+        return None
+    return hits[0] if hits else None
 
 
 def _cyl_face(b, r, joined_only=False):
-    """The rebuilt curved face that matches an exported one: same radius, axis direction and a shared point."""
+    """The rebuilt curved face that matches an exported one: same radius, axis direction and a shared point.
+    Searched in the form it was on, or in the joined solids that hold a member of its join / cut group. Two
+    such faces at the same place mean no answer."""
     cy = r['cyl']
     pt = X(r['origin']); ax = X(cy['axis']).Normalize()
     opt = Options(); opt.ComputeReferences = True
     els = []
+    group = _combo_forms(b, r) if r.get('combo') else None
     if not r.get('combo') and r.get('elem_id') in (b.form_map or {}):
         els.append(b.form_map[r['elem_id']])
     elif not joined_only:
-        els.extend((b.form_map or {}).values())
+        els.extend(group if group is not None else (b.form_map or {}).values())
+    want = None
+    if group is not None:
+        want = set()
+        for el in group:
+            try:
+                want.add(eid(el.Id))
+            except Exception:
+                pass
     for gc in FilteredElementCollector(b.doc).OfClass(GeomCombination):
+        if want is not None:
+            try:
+                if not any(eid(m.Id) in want for m in gc.AllMembers):
+                    continue
+            except Exception:
+                continue
         els.append(gc)
-    best = None
+    hits = []
     for el in els:
         try:
             ge = el.get_Geometry(opt)
@@ -117,9 +140,12 @@ def _cyl_face(b, r, joined_only=False):
                     dist = ir.Distance if ir is not None else 1e3
                 except Exception:
                     continue
-                if dist < 1e-4 and (best is None or dist < best[0]):
-                    best = (dist, f)
-    return best[1] if best is not None else None
+                if dist < 1e-4:
+                    hits.append(f)
+    if len(hits) > 1:
+        _note(b, 'face', '%d curved faces lie at the same place, so which one a constraint belongs to is not known' % len(hits))
+        return None
+    return hits[0] if hits else None
 
 
 def _level(doc):
@@ -472,22 +498,25 @@ def _js_same(a, c, tol=1e-5):
         return False
 
 
-def _path_owners(b, c):
-    """The rebuilt sweeps whose path was picked from the exported curve c (a model line in the original). The
-    path of such a sweep is rebuilt as its own sketch, so a lock on the picked line belongs on that sketch."""
+def _picked(fd):
+    """The exported picked path curves of a sweep or swept blend (empty when its path is its own sketch)."""
     out = []
-    for fd in b.D.get('forms') or []:
-        picked = []
-        if fd.get('kind') == 'Sweep' and 'path_sketch' not in fd:
-            for loop in fd.get('path_3d') or []:
-                picked.extend(loop)
-        elif fd.get('selected_path') and not fd.get('PathSketch'):
-            picked.append(fd['selected_path'])
-        if any(_js_same(pc, c) for pc in picked):
-            el = (b.form_map or {}).get(fd.get('id'))
-            if el is not None:
-                out.append(el)
+    if fd.get('kind') == 'Sweep' and 'path_sketch' not in fd:
+        for loop in fd.get('path_3d') or []:
+            out.extend(loop)
+    elif fd.get('selected_path') and not fd.get('PathSketch'):
+        out.append(fd['selected_path'])
     return out
+
+
+def _owner_curve(b, fd, c, unread):
+    """The one curve of this sweep's rebuilt path sketch that is the exported curve c. None when the sweep was
+    not rebuilt, the curve is not there, or it is there more than once."""
+    el = (b.form_map or {}).get(fd.get('id'))
+    if el is None:
+        return None
+    found = _pool(b, el, 'PathSketch', c, unread)
+    return found[0] if len(found) == 1 else None
 
 
 def _pool(b, el, attr, c, unread):
@@ -540,72 +569,135 @@ def _free_match(e, c, unread):
 
 
 def _sketch_targets(b, r, unread=None):
-    """(rebuilt curves for an exported curve reference, owner known). With a form recorded, only that sketch of
-    that form is searched. Without one the curve was a model line: its owners are the sweeps whose path was
-    picked from it and the rebuilt line itself (found by id). Only when no owner is recorded is every path
-    sketch and free line searched by position, and then the answer counts only if it is the only one."""
+    """(rebuilt curves for an exported curve reference, identity proven, an expected owner failed).
+
+    With a form recorded, only that sketch of that form is searched: proven.
+    Without one the reference was on a line outside the forms. Then, in this order and never mixed:
+    1. By identity. The sweeps whose path element is this very line (path_src), and the rebuilt free line with
+       this id. Each sweep must give exactly one curve. Proven.
+    2. By descent, not proven. The line is not rebuilt (a line of a sketch that belongs to no form), but the
+       package holds sweeps whose path was picked at exactly this place. Each must give exactly one curve.
+    3. By position, not proven: every rebuilt path sketch and free line. Counts only if it is the only one.
+    An owner that is expected and gives no curve, or several, fails the whole reference: there is no falling
+    back to another curve at the same place."""
     c = r.get('curve') or {}
     if unread is None:
         unread = []
     if c.get('type') not in ('Line', 'Arc'):
-        return [], False
+        return [], False, False
     el = (b.form_map or {}).get(r.get('form'))
     if el is not None:
-        return _pool(b, el, r.get('sketch_attr') or 'Sketch', c, unread), True
+        return _pool(b, el, r.get('sketch_attr') or 'Sketch', c, unread), True, False
     if r.get('form') is not None:
-        return [], False
-    out = []
-    for f in _path_owners(b, c):
-        out.extend(_pool(b, f, 'PathSketch', c, unread))
-    fl = (getattr(b, 'free_map', None) or {}).get(r.get('elem_id'))
-    if fl is not None and _free_match(fl, c, unread):
-        out.append(fl)
-    if out:
-        return out, True
+        return [], False, False
+    out = []; failed = False
+    sid = r.get('elem_id')
+    forms = b.D.get('forms') or []
+    by_id = [fd for fd in forms if sid is not None and sid in (fd.get('path_src') or [])]
+    fl = (getattr(b, 'free_map', None) or {}).get(sid)
+    if by_id or fl is not None:
+        for fd in by_id:
+            one = _owner_curve(b, fd, c, unread)
+            if one is None:
+                failed = True
+            else:
+                out.append(one)
+        if fl is not None:
+            if _free_match(fl, c, unread):
+                out.append(fl)
+            else:
+                failed = True
+        # A sweep whose path was picked at this place, but whose path element is another one: in the
+        # original its path followed this line. The rebuilt path is its own sketch, so it gets the
+        # constraint too - by descent, which is not proven.
+        proven = True
+        for fd in forms:
+            if fd not in by_id and any(_js_same(pc, c) for pc in _picked(fd)):
+                proven = False
+                one = _owner_curve(b, fd, c, unread)
+                if one is None:
+                    failed = True
+                else:
+                    out.append(one)
+        return out, proven, failed
+    by_geo = [fd for fd in forms if any(_js_same(pc, c) for pc in _picked(fd))]
+    if by_geo:
+        for fd in by_geo:
+            one = _owner_curve(b, fd, c, unread)
+            if one is None:
+                failed = True
+            else:
+                out.append(one)
+        return out, False, failed
     for f in (b.form_map or {}).values():
         out.extend(_pool(b, f, 'PathSketch', c, unread))
     for e in (getattr(b, 'free_map', None) or {}).values():
         if _free_match(e, c, unread):
             out.append(e)
-    return out, False
+    return out, False, len(out) > 1
+
+
+def _is_circle(r):
+    c = r.get('curve') or {}
+    return c.get('type') == 'Arc' and 'p0' not in c
 
 
 def _whole_circle(b, r, found):
     """Are these rebuilt curves the exported full circle, whole and once (Revit stores a rebuilt profile circle
-    as two half arcs)?"""
-    c = r.get('curve') or {}
-    if c.get('type') != 'Arc' or 'p0' in c or r.get('end') is not None:
+    as two half arcs)? Also asked of a single curve: one half arc is not the circle."""
+    if not _is_circle(r) or r.get('end') is not None:
         return False
     try:
-        return circle_cover(c, [mc.GeometryCurve for mc in found])
+        return circle_cover(r.get('curve') or {}, [mc.GeometryCurve for mc in found])
     except Exception:
         return False
 
 
-def _sketch_curve(b, r):
-    """The rebuilt curve an exported curve reference belongs on, or None when there is none or it cannot be
-    told which. Two cases have several rebuilt curves for one original, all of them proven: a model line
-    with several owners (sweeps picked from it, the line itself), and a full circle rebuilt as half arcs.
-    Then the first is returned, and the others (_twins) get the same constraint."""
-    found, sure = _sketch_targets(b, r)
+def _checked_targets(b, r):
+    """Every rebuilt curve an exported curve reference belongs on, or [] when that cannot be established.
+    All of them get the constraint (a circle is two half arcs; a line can be the path of several sweeps).
+    What is not established is noted, and so is a binding that rests on position only."""
+    unread = []
+    found, proven, failed = _sketch_targets(b, r, unread)
+    if failed:
+        _note(b, 'owner', 'a sweep path or line that a constraint belongs on was not found, or was found more than '
+                          'once, so the constraint was not put on another curve at the same place')
+        return []
+    if _is_circle(r):
+        # a full circle: the rebuilt curves must be all of it, once - also when only one was found
+        if not found or not proven or not _whole_circle(b, r, found):
+            if unread:
+                _note(b, 'circle', '%d curve(s) of a profile could not be read, so it is not known whether the whole '
+                                   'circle that a constraint was on was rebuilt' % len(unread))
+            elif len(found) > 1:
+                _note(b, 'curve', '%d rebuilt curves lie where one constrained circle was and they are not the '
+                                  'whole circle once' % len(found))
+            return []
+        return found
     if not found:
-        return None
-    if len(found) > 1 and not (sure and (r.get('form') is None or _whole_circle(b, r, found))):
-        _note(b, 'curve', '%d rebuilt curves lie where one constrained curve was, so which one a constraint '
-                           'belongs to is not known' % len(found))
-        return None
-    return found[0]
+        return []
+    if r.get('form') is not None:
+        if len(found) != 1:
+            _note(b, 'curve', '%d rebuilt curves lie where one constrained curve was, so which one a constraint '
+                              'belongs to is not known' % len(found))
+            return []
+        return found
+    if not proven:
+        _note(b, 'position', 'a constraint of the original was on a line that is not rebuilt (a line outside the '
+                             'forms). It was put on the rebuilt curve at the same place; that this is the same '
+                             'relationship is not confirmed')
+    return found
+
+
+def _sketch_curve(b, r):
+    found = _checked_targets(b, r)
+    return found[0] if found else None
 
 
 def _twins(b, r):
     if r.get('t') != 'sketch':
         return []
-    found, sure = _sketch_targets(b, r)
-    if not sure or len(found) < 2:
-        return []
-    if r.get('form') is None or _whole_circle(b, r, found):
-        return found[1:]
-    return []
+    return _checked_targets(b, r)[1:]
 
 
 def _curve_ref(b, r, mc):
@@ -617,11 +709,6 @@ def _curve_ref(b, r, mc):
         _note(b, 'end', 'which end of a rebuilt curve a constraint belongs to could not be told')
         return None
     return g.GetEndPointReference(k)
-
-
-def _sketch_curves(b, r, unread=None):
-    """All rebuilt curves that match an exported curve reference (a circle can be two half arcs)."""
-    return _sketch_targets(b, r, unread)[0]
 
 
 def _direct_sketch(b, dim, rep, is_eq):
@@ -682,11 +769,45 @@ def _direct_sketch(b, dim, rep, is_eq):
                     return dm
             res, err = _try(b, mk)
             if res is not None:
-                _record(b, res, label is not None or is_eq, False)
                 return res
         return None
-    if make(refs) is None:
+    # One original constraint can need several rebuilt ones: a full circle is two half arcs, and a line can be
+    # the path of several sweeps. They are made in one group that is undone unless every one of them exists:
+    # a constraint on part of what the original held is worse than none, and would be counted as rebuilt.
+    # References on the same original curve (its two ends) move to the same rebuilt curve together.
+    sets = [refs]
+    twins = [_twins(b, r) for r in dim['refs']]
+    for j in range(max([len(t) for t in twins] + [0])):
+        other = list(refs)
+        for k in range(len(dim['refs'])):
+            if j < len(twins[k]):
+                other[k] = _curve_ref(b, dim['refs'][k], twins[k][j])
+                if other[k] is None:
+                    return False
+        sets.append(other)
+    tg = DB.TransactionGroup(b.doc, 'RFD curve constraint')
+    tg.Start()
+    made = []
+    ok = True
+    try:
+        for rs in sets:
+            res = make(rs)
+            if res is None:
+                ok = False
+                break
+            made.append((eid(res.Id), res))
+        if ok:
+            for cid, res in made:
+                if b.doc.GetElement(ElementId(cid)) is None:
+                    ok = False
+    except Exception:
+        ok = False
+    if not ok:
+        tg.RollBack()
         return False
+    tg.Assimilate()
+    for cid, res in made:
+        _record(b, res, label is not None or is_eq, False)
     if align:
         rep['locks_ok'] += 1
     else:
@@ -697,27 +818,8 @@ def _direct_sketch(b, dim, rep, is_eq):
             rep['labels_ok'] += 1
     rep['sketch_ok'] = rep.get('sketch_ok', 0) + 1
     rep['sketch_direct'] = rep.get('sketch_direct', 0) + 1
-    # A model line that sweep paths were picked from has several rebuilt owners (each sweep's own path
-    # sketch, and the line). The original constraint moved all of them, so each gets it.
-    for k in range(len(dim['refs'])):
-        for mc in _twins(b, dim['refs'][k]):
-            ref2 = _curve_ref(b, dim['refs'][k], mc)
-            other = list(refs)
-            other[k] = ref2
-            if ref2 is not None and make(other) is not None:
-                rep['twins_ok'] = rep.get('twins_ok', 0) + 1
-                continue
-            # kept on the builder and written into the final report (this may be the pass before the join)
-            what = 'made on one curve, but not on another sweep path or model line at the same place'
-            lost = getattr(b, 'twin_lost', None)
-            if lost is None:
-                lost = b.twin_lost = []
-            if is_eq:
-                lost.append(('eq_lost', 'equal (EQ) dimension: %s' % what))
-            elif dim.get('label'):
-                lost.append(('driving_lost', '%s (%s)' % (dim['label'], what)))
-            else:
-                lost.append(('lock', what))
+    if len(sets) > 1:
+        rep['twins_ok'] = rep.get('twins_ok', 0) + len(sets) - 1
     return True
 
 
@@ -734,13 +836,15 @@ def _radial(b, dim, label, rep):
     c = r.get('curve') or {}
     what = dim.get('label') or 'radius dimension'
     unread = []
-    arcs, sure = _sketch_targets(b, r, unread)
+    arcs, proven, failed = _sketch_targets(b, r, unread)
     whole = False
     try:
-        if 'p0' in c:
+        if failed or not proven:
+            whole = False
+        elif 'p0' in c:
             whole = len(arcs) == 1                  # an arc: exactly one rebuilt arc
         else:
-            whole = sure and circle_cover(c, [mc.GeometryCurve for mc in arcs])
+            whole = circle_cover(c, [mc.GeometryCurve for mc in arcs])
     except Exception:
         unread.append('arc')
     if not whole:
@@ -864,6 +968,14 @@ def _record(b, el, labelled, converted=False):
     except Exception:
         pass
     b.created_constraints.append((cid, name, refs, converted))
+    reps = None
+    try:
+        reps = sorted(r.ConvertToStableRepresentation(b.doc) for r in el.References)
+    except Exception:
+        pass
+    if getattr(b, 'created_reps', None) is None:
+        b.created_reps = {}
+    b.created_reps[cid] = reps
     b.created_src[cid] = getattr(b, '_cur_dim', None)
 
 
@@ -954,6 +1066,11 @@ def positions(b):
         if c.IsBound:
             out[key + (0,)] = _p3(c.GetEndPoint(0)); out[key + (1,)] = _p3(c.GetEndPoint(1))
             out[key + (2,)] = _p3(c.Evaluate(0.5, True))
+        if isinstance(c, Arc) or not c.IsBound:
+            # a circle has no ends: its centre, radius and plane are what can move
+            out[key + (3,)] = _p3(c.Center)
+            out[key + (4,)] = (c.Radius, 0.0, 0.0)
+            out[key + (5,)] = _p3(c.Normal)
     for k, mc in (getattr(b, 'rl_map', None) or {}).items():
         add(('rl', k), mc.GeometryCurve)
     for k, mc in (getattr(b, 'free_map', None) or {}).items():
@@ -1054,6 +1171,16 @@ def same_array(D, dim):
     return False
 
 
+def spans_array(D, dim):
+    """Does this dimension run over every member of one array (the array's own equal spacing)?"""
+    ids = set(r.get('elem_id') for r in dim.get('refs') or [])
+    for a in D.get('array_info') or []:
+        members = set(a.get('members') or [])
+        if a.get('members_read') and members and ids == members:
+            return True
+    return False
+
+
 def _combo_face_dims(b):
     out = []
     for d in b.D.get('dimensions', []):
@@ -1106,10 +1233,77 @@ def rebuild_before_join(b):
     return b.pre_built
 
 
+def _allowed_hosts(b, r):
+    """Ids of the rebuilt elements a face reference may be on after the join: the form it was on, the members
+    of its join / cut group, and the joined solids that hold any of them."""
+    els = []
+    el = (b.form_map or {}).get(r.get('elem_id'))
+    if el is not None:
+        els.append(el)
+    els.extend(_combo_forms(b, r) or [])
+    ids = set()
+    for el in els:
+        try:
+            ids.add(eid(el.Id))
+        except Exception:
+            pass
+    if ids:
+        try:
+            for gc in FilteredElementCollector(b.doc).OfClass(GeomCombination):
+                if any(eid(m.Id) in ids for m in gc.AllMembers):
+                    ids.add(eid(gc.Id))
+        except Exception:
+            pass
+    return ids
+
+
+def ref_fits(b, r, host_id, g):
+    """Is the read-back reference (element id, geometry) the rebuilt counterpart of exported reference r?
+    Same kind, same element or join group, and for a face the same place."""
+    t = r.get('t')
+    if t in ('rp', 'level'):
+        return host_id is not None and host_id == _new_id(b, r)
+    if t == 'refline':
+        el = (getattr(b, 'rl_map', None) or {}).get(r.get('elem_id'))
+        return el is not None and host_id == eid(el.Id)
+    if t == 'face':
+        if host_id not in _allowed_hosts(b, r):
+            return False
+        if r.get('cyl'):
+            cy = r['cyl']
+            try:
+                return (isinstance(g, CylindricalFace) and abs(g.get_Radius(0).GetLength() - cy['radius']) < 1e-4
+                        and abs(abs(g.Axis.DotProduct(X(cy['axis']).Normalize())) - 1) < 1e-4)
+            except Exception:
+                return False
+        if not isinstance(g, PlanarFace):
+            return False
+        o = X(r['origin']); n = X(r['normal'])
+        return abs(abs(g.FaceNormal.DotProduct(n)) - 1) < 1e-3 and abs((o - g.Origin).DotProduct(g.FaceNormal)) < 1e-4
+    if t == 'inst':
+        el = (getattr(b, 'inst_map', None) or {}).get(r.get('elem_id'))
+        try:
+            return el is not None and host_id == eid(el.Id)
+        except Exception:
+            return False
+    if t == 'sketch':
+        for mc in _checked_targets(b, r):
+            try:
+                if host_id == eid(mc.Id):
+                    return True
+            except Exception:
+                pass
+        return False
+    return None             # a kind of reference that cannot be read back
+
+
 def attached(b, rep):
-    """After the join: a constraint made before it must still hold the faces it was made on. That it still
-    exists does not prove that. Each planar face it now references must be one of the faces of the original
-    constraint (same plane); a reference that can no longer be read, or lies elsewhere, is reported."""
+    """After the join: a constraint made before it must still hold exactly what the original held. That it
+    still exists does not prove that. Its references are read back and matched one to one against the
+    references of the original constraint: none missing, none twice, none extra, each on the right element
+    or join group and, for a face, at the right place. They must also be the same references it was made
+    with. Whatever cannot be read back or matched is reported as not confirmed (NOT CHECKED) - also for a
+    plain lock, and also when the reason is that the join removed the face."""
     src = {}
     for d in b.D.get('dimensions', []):
         src[d.get('id')] = d
@@ -1120,40 +1314,60 @@ def attached(b, rep):
         el = b.doc.GetElement(ElementId(cid))
         if el is None:
             continue                    # gone: the audit reports it
-        want = [r for r in (src.get(did) or {}).get('refs', []) if r.get('t') == 'face' and not r.get('cyl')]
         what = labelled or 'lock'
+        want = list((src.get(did) or {}).get('refs', []))
         try:
             now = list(el.References)
         except Exception:
             _note(b, 'attach', '%s: its references could not be read after the join' % what)
             continue
+        if len(now) != len(want) or not now:
+            _note(b, 'attach', '%s: the original had %d reference(s); after the join it has %d' % (what, len(want), len(now)))
+            continue
+        made = (getattr(b, 'created_reps', None) or {}).get(cid)
+        if made is not None:
+            try:
+                cur = sorted(rf.ConvertToStableRepresentation(b.doc) for rf in now)
+            except Exception:
+                cur = None
+            if cur != made:
+                _note(b, 'attach', '%s: its references are not the ones it was made with before the join' % what)
+                continue
+        left = list(want)
+        bad = None
         for rf in now:
             try:
                 host = b.doc.GetElement(rf.ElementId)
                 g = host.GetGeometryObjectFromReference(rf) if host is not None else None
+                hid = eid(rf.ElementId)
             except Exception:
-                g = None
+                host = None; g = None; hid = None
             if host is None:
-                _note(b, 'attach', '%s: an element it was made on is gone after the join' % what)
-                continue
-            if g is None:
-                # The face was taken away by the join (that is why the constraint was made before it). It
-                # cannot be read back, so what it holds is shown only by the saved types still matching:
-                # a driver or EQ is then not confirmed, a plain lock is a review item.
-                if labelled:
-                    _note(b, 'attach', '%s: it holds a face that the join removed, so what it is attached to cannot be read back' % what)
-                else:
-                    rep['prejoin_unread'] = rep.get('prejoin_unread', 0) + 1
+                bad = 'an element it was made on is gone after the join'
                 break
-            if not isinstance(g, PlanarFace) or not want:
-                continue
-            fine = False
-            for r in want:
-                o = X(r['origin']); n = X(r['normal'])
-                if abs(abs(g.FaceNormal.DotProduct(n)) - 1) < 1e-3 and abs((o - g.Origin).DotProduct(g.FaceNormal)) < 1e-4:
-                    fine = True
-            if not fine:
-                _note(b, 'attach', '%s: after the join it holds a face at a different place than in the original' % what)
+            hit = None
+            unknown = False
+            for r in left:
+                if r.get('t') == 'face' and g is None:
+                    continue
+                fit = ref_fits(b, r, hid, g)
+                if fit is None:
+                    unknown = True
+                if fit:
+                    hit = r
+                    break
+            if hit is None:
+                if g is None and any(r.get('t') == 'face' for r in left):
+                    bad = ('it holds a face that the join removed, so what it is attached to cannot be read back; '
+                           'only the saved types show that it works')
+                elif unknown:
+                    bad = 'one of its references is of a kind that cannot be read back'
+                else:
+                    bad = 'one of its references is missing, doubled or on a different element or place than in the original'
+                break
+            left.remove(hit)
+        if bad:
+            _note(b, 'attach', '%s: %s' % (what, bad))
 
 
 def rebuild(b, only=None):
@@ -1237,6 +1451,9 @@ def rebuild(b, only=None):
             continue
         b._cur_dim = dim.get('id')
         src_dim = dim
+        if _is_auto(dim) and not getattr(b, 'stand_ins', False):
+            rep['auto_off'] = rep.get('auto_off', 0) + 1
+            continue
         if _is_auto(dim):
             made = _plain_dim(b, dim)
             if made is not None:
@@ -1273,7 +1490,11 @@ def rebuild(b, only=None):
         # Only when every reference is a recorded member of one and the same array, and never for a labelled
         # dimension: a parameter that drove the spacing is a lost driver.
         if kinds and not dim.get('label') and same_array(b.D, dim):
-            rep['array_dims_skipped'] = rep.get('array_dims_skipped', 0) + 1
+            if is_eq and not spans_array(b.D, dim):
+                # an EQ over some of the members is not the array's own spacing: its purpose is not known
+                rep['array_eq_unsure'] = rep.get('array_eq_unsure', 0) + 1
+            else:
+                rep['array_dims_skipped'] = rep.get('array_dims_skipped', 0) + 1
             continue
         bad = False
         for k in kinds:
@@ -1440,12 +1661,6 @@ def rebuild(b, only=None):
                 rep['locks_lost'] += 1
     if only is not None:
         b.pre_raw = dict((k, rep.get(k, 0)) for k in RAW_KEYS)
-    else:
-        for kind, text in getattr(b, 'twin_lost', []):
-            if kind == 'lock':
-                rep['locks_lost'] += 1
-            else:
-                rep[kind].append(text)
     audit(b, rep)
     if getattr(b, 'unregistered', 0):
         rep['unregistered'] = b.unregistered

@@ -204,3 +204,69 @@ Results, export Revit 2026.4, rebuild Revit 2024.3, in memory, nothing saved:
 - **No public fixture yet** for lookup dependencies, reversed paths, split circles, revolved bodies and arrays.
   The probes are unit tests with fake geometry.
 - **Buttons, second save, reopen, project connection test, Revit 2023:** not run in this round.
+
+---
+
+# Response to the fifth independent review of 24 Dec 2026
+
+The hold is accepted. The four blockers and the three decisions are implemented as the review states them. The
+reviewer's four checks are in `tests/test_binding.py` and pass, with 29 more around them, including checks of the
+final severity through production `rebuild` and `verdict`. Offline: 128, 45 and 89, none wrong. All five
+packages were exported again from Revit 2026.4 (the export now records the identity of a picked path) and
+rebuilt in Revit 2024.3, in memory.
+
+| Finding | Fix | Regression |
+|---|---|---|
+| 1 A full-circle lock could cover one half | `_checked_targets`: every reference to a full circle needs `circle_cover`, also with one candidate. An unreadable curve in that sketch is reported. The constraint and its copies on the other curves are made in one `TransactionGroup` and undone unless all exist (`_direct_sketch`) | reviewer's check 1; `ordinary circle lock: one readable half`; three `severity: lock on a circle` cases (2 locks PASS, unreadable half NOT CHECKED with no lock, one half WARNING with no lock) |
+| 2 Matching sweep geometry did not prove ownership | The exporter writes `path_src`: the id of each sweep's own path element. `_sketch_targets` works in three steps that are never mixed: by identity (proven), by descent (the package holds a sweep picked at that place: not proven), by position (not proven, and only if it is the only curve there). Each expected owner must give exactly one curve; if one gives none or several the whole reference fails and no other curve at that place is used. Any binding that is not by identity is NOT CHECKED. A path's own element is no longer also rebuilt as a free line | reviewer's checks 2 and 3; `path:` cases; six `severity:` cases: identity PASS, two sweeps at one place NOT CHECKED, one path missing FAIL, a stranger at the same place not used, a line twice in one path FAIL, second dimension refused undoes the first |
+| 3 Post-join check accepted missing or substituted references | `attached` matches the read-back references one to one against the original's: same number, each on the mapped element or join group, each face at its place, none used twice; and they must be the references the constraint was made with (stable representation recorded at creation). Anything else is NOT CHECKED, for a plain lock too. `_void_face` and `_cyl_face` search only the requested join group and return nothing when two faces qualify | reviewer's check 4; nine `readback:` cases (none, one, both on one plane, other host, third plane, removed face, changed references); two `void face:` cases in both orders |
+| 4 The movement guard could not see an unbound circle | `positions` records centre, radius and plane normal of every arc and circle | two `stand-in guard:` cases with a 0.05 ft centre shift |
+| Decision: stand-ins | Off by default. `_stand_in_fallback`: only when Revit refuses a type or the repair had to remove a lock, and the package has such dimensions, the family is built once more from scratch with guarded stand-ins; that build is kept only if every type switches and fewer locks are removed. The result then carries a WARNING. That the original's automatic dimensions are not rebuilt is in the "never checked" list of every result | live comparison below |
+| Decision: array EQ | Counted with the array only when it runs over every member of that array (`spans_array`). An EQ over some members is NOT CHECKED. A label is always a lost driver. Driven array stays FAIL for the package | `array:` cases, `severity: EQ over part of an array` |
+| Formula warning for a parameter named `2` | `formula_doubts` looks only at names that contain an operator, as whole words, outside numbers, quotes and brackets | `formula: a parameter named "2" raises no doubt` |
+
+## A correction to my fourth response
+
+I wrote that one lock on OS2 MCP holds a face that the join removes and cannot be read back. That was wrong.
+The reference that returned no geometry was the **level**, which never returns geometry. Read back with the
+new one-to-one check, all three constraints made before the join on OS2 MCP hold exactly the original's
+references: a planar face of the right solid and a reference line; a planar face and the level; a curved face
+and a profile arc. The WARNING I added for it is gone, and so is my question 2.
+
+## Both stand-in modes, from fresh builds (Revit 2024.3)
+
+| Family | Without stand-ins | With guarded stand-ins | Kept |
+|---|---|---|---|
+| OS2 30,60,90A PSU | all 4 types switch, nothing removed, all match | 6 made, 2 left out (moved up to 1.0 mm), all match | without |
+| OS2 Controller | all 3 types switch, nothing removed, all match | 14 made, 5 left out (up to 16 mm), all match | without |
+| OS2 MCP | the repair has to remove 1 lock, then all 3 types are 12 to 13 % too large (FAIL) | 17 made, 8 left out (up to 7.6 mm), nothing removed, all match | with |
+| Standard AT12, private family | no such dimensions | - | - |
+
+So stand-ins fix a reproducible problem on one family and are not needed on the other two. Not done from the
+review's list: measuring again after late planes, each type change and a reopen; the guard runs when the
+dimension is made.
+
+## Results
+
+| Family | Result | Types | Connectors | Why not better |
+|---|---|---|---|---|
+| OS2 Controller | WARNING | 3 of 3 | 3 of 3 | 1 lock not rebuilt |
+| OS2 30,60,90A PSU | WARNING | 4 of 4 | 8 of 8 | 1 lock not rebuilt; nested logo: repair removed 1 lock |
+| OS2 MCP | WARNING | 3 of 3 | 3 of 3 | 1 lock not rebuilt; rebuilt with stand-ins |
+| Standard AT12 | WARNING | 1 of 1 | none | 2 locks not rebuilt |
+| private family, 5 parts | FAIL | 1 of 1 each | 2 of 2 on two parts | one part FAIL (driven array); the stock flange NOT CHECKED; three WARNING |
+
+The stock flange is NOT CHECKED by the new rule 2, and correctly. Its locks are on lines of a sketch that
+belongs to no form. The sweep paths were picked from those lines. The API gives the path element's own id, not
+the line it was picked from, so the tool puts the locks on the rebuilt path at the same place and says that
+this is by position.
+
+## Not done
+
+- No shareable fixture. The agent session cannot save a family, so one has to be made by hand.
+- No save through the buttons with this commit, no second run, no reopen.
+- No flex of single parameters, no project connection test, no Revit 2023.
+- The fallback decides by refused types and removed locks, not by the final verdict.
+- A sweep that picks its path from a line of a form-less sketch is rebuilt with its own path sketch; the
+  original line is not rebuilt. Rebuilding that line and picking the path from it would make the binding
+  provable. Not attempted.

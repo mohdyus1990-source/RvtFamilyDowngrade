@@ -282,7 +282,8 @@ WORDING = {'PASS': 'All supported checks passed.',
 # things this version never checks: listed in every result so that PASS is not read as "everything"
 NEVER_CHECKED = ['materials and appearance', 'visibility by view and detail level', 'subcategories',
                  'symbolic lines and 2D detail', 'behaviour when connected to pipes, ducts or cables in a project',
-                 'how each shape changes when a parameter is edited by hand (only the saved types are compared)']
+                 'how each shape changes when a parameter is edited by hand (only the saved types are compared)',
+                 'the automatic sketch dimensions of the original, which are not rebuilt (a free end of a reference line may follow a different reference)']
 
 
 def old_schema_of(fp):
@@ -661,10 +662,14 @@ def verdict(report, ref, new, rename=None, note=None):
         nc.append('Constraint to the host face of the template could not be rebuilt or confirmed: %s' % m)
     for m in c.get('unverified', []):
         nc.append('Not confirmed while rebuilding constraints: %s.' % m)
-    if c.get('prejoin_unread'):
-        _issue(issues, 'WARNING', '%d lock(s) hold a face that Join / Cut Geometry removed. They were made before the join and still '
-               'exist, but what they are attached to cannot be read back; only the saved types show that they work.' % c['prejoin_unread'],
-               'Flex the family (change each driving parameter) and check that the joined or cut shape follows.')
+    if c.get('array_eq_unsure'):
+        nc.append('%d equal (EQ) dimension(s) between some members of an array were not rebuilt; whether they did more than '
+                  'the array itself is not known.' % c['array_eq_unsure'])
+    if c.get('stand_ins'):
+        _issue(issues, 'WARNING', 'Without stand-ins for the original\'s automatic sketch dimensions Revit refused %d type(s) and %d lock(s) '
+               'had to be removed, so the family was rebuilt with %d stand-in dimension(s).'
+               % (c['stand_ins'].get('refused', 0), c['stand_ins'].get('removed', 0), c.get('auto_ok', 0)),
+               'Flex the family (change each driving parameter) and check that the shape follows.')
     if c.get('auto_moved'):
         _issue(issues, 'WARNING', '%d automatic sketch dimension(s) of the original were left out because adding them '
                'moved geometry.' % c['auto_moved'], 'Flex the family (change each driving parameter) and check that the shape follows.')

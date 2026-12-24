@@ -229,12 +229,18 @@ class _Exporter(object):
                 p3 = e.Path3d
                 if p3 is not None:
                     lps = []
+                    src = []
                     for arr in p3.AllCurveLoops:
                         lp = []
                         for c in arr:
                             lp.append(curve_js(c))
+                            try:
+                                src.append(eid(c.Reference.ElementId))     # the path's own element
+                            except Exception:
+                                pass
                         lps.append(lp)
                     d['path_3d'] = lps
+                    d['path_src'] = src
             except Exception:
                 pass
             forms.append(d)
@@ -250,6 +256,10 @@ class _Exporter(object):
             try:
                 if e.SelectedPath is not None:
                     d['selected_path'] = curve_js(e.SelectedPath)
+                    try:
+                        d['path_src'] = [eid(e.SelectedPath.Reference.ElementId)]
+                    except Exception:
+                        pass
             except Exception:
                 pass
             forms.append(d)

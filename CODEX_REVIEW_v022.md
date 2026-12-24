@@ -6,35 +6,36 @@ Date: 24 Dec 2026. Branch `v0.2.2`; the head is the commit that carries this fil
 This replaces the first review request. The history of the four earlier reviews and what was done about each
 is in `CODEX_RESPONSE_v022.md`.
 
-## Fifth review: what changed since `17ca6ff`
+## Sixth review: what changed since `69263cf`
 
-The fourth review (HOLD) found that a constraint could be attached to the wrong thing while the saved types
-still matched. Every finding is fixed; the table, the regression for each, and what the live run showed are in
-the last section of `CODEX_RESPONSE_v022.md`. In short:
+The fifth review (HOLD) showed that a constraint could still be counted as rebuilt while it held only part of
+what the original held. All four blockers and the three decisions are implemented; the table, the tests and
+the live comparison are in the last section of `CODEX_RESPONSE_v022.md`. In short:
 
-- A radius label is made only on arcs proven to be the whole circle, once, in one group that is rolled back
-  unless every label exists (`circle_cover`, `_radial`).
-- A curve end is found by position; owners of a picked line are mapped from the package, not searched
-  (`end_index`, `_sketch_targets`, `_twins`).
-- The array shortcut needs proven membership of one array and never applies to a label (`same_array`,
-  `array_info`, `array_states`).
-- Stand-in dimensions need a confirmed line end and are rolled back if any recorded point moves (`positions`,
-  `moved`). Live, this guard left out 2, 5 and 8 dimensions on three families; the largest move was 16 mm.
-- One formula reader for dependencies and renaming (`formula_tokens`).
-- Faces at the same place are told apart by join group and area or not bound at all (`_strict_face`);
-  constraints made before the join are read back after it (`attached`).
-- Counts made before the join are carried raw (`pre_raw`).
+- Every reference to a full circle needs the whole circle, also with one candidate (`_checked_targets`). A
+  constraint and its copies on the other curves are one group, all or nothing (`_direct_sketch`).
+- A picked path has an identity in the package (`path_src`). Owners are found by identity, else by descent,
+  else by position, never mixed; an expected owner that fails is not replaced. Anything not by identity is
+  NOT CHECKED (`_sketch_targets`).
+- After the join, references are matched one to one against the original's and against the ones the
+  constraint was made with (`attached`, `ref_fits`). Void and curved faces are searched in their own join
+  group only.
+- The movement guard records circles. Stand-ins are off by default and are used only as a fallback
+  (`_stand_in_fallback`); both modes were compared from fresh builds.
+- An EQ is counted with an array only when it runs over every member.
 
-New test file: `tests/test_binding.py`. Totals: 128, 44 and 56, none wrong.
+Totals: `tests/test_verdict.py` 128, `tests/test_repair.py` 45, `tests/test_binding.py` 89, none wrong.
+
+A correction: my fourth response said one lock on OS2 MCP holds a face removed by the join. It does not; the
+unreadable reference was the level. All three constraints made before the join read back complete.
 
 Questions for this review:
 
-1. `_twins`: when a model line has several proven owners, every owner gets the constraint. Is that the right
-   reading of the original, or can it over-constrain?
-2. A lock on a face removed by the join is now WARNING ("cannot be read back"). Should it be NOT CHECKED?
-3. The stand-in guard fired on confirmed line ends. Should stand-in dimensions be dropped altogether, now that
-   every type switches without the ones left out?
-4. An EQ between proven members of one array is counted with the array, not as a lost EQ. Acceptable?
+1. Binding by descent or by position is NOT CHECKED but the constraint is still made (so the sweep follows).
+   The alternative is not to make it, which loses behaviour. Is making it and saying so the right choice?
+2. `attached` accepts a reference to a level, plane or reference line by element id alone. Enough?
+3. The fallback to stand-ins is decided by refused types and removed locks. Should a FAIL in the comparison
+   also trigger it?
 
 ## What to decide
 

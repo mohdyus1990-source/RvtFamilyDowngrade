@@ -117,6 +117,38 @@ def _needs_work_plane(manifest, pkg_dir):
     return out
 
 
+def _stand_in_fallback(app, D, pkg_dir, docs, b):
+    """The family is rebuilt without stand-ins for the original's automatic sketch dimensions. Only if Revit
+    then refuses a type, or the repair had to remove a lock to make the types switch, and the package has
+    such dimensions, it is rebuilt once more from scratch with them (each made behind the movement guard).
+    The second build is kept only if every type then switches and fewer locks had to be removed."""
+    fx = b.report.get('flex') or {}
+    refused = fx.get('types_refused') or []
+    removed = fx.get('locks_removed') or 0
+    if not (refused or removed) or not any(constraints._is_auto(d) for d in D.get('dimensions', [])):
+        return b
+
+    def on(bb):
+        bb.stand_ins = True
+    try:
+        b2 = build_family(app, D, pkg_dir, docs, tweaks=on)
+    except Exception:
+        return b
+    fx2 = b2.report.get('flex') or {}
+    if fx2.get('types_refused') or (not refused and (fx2.get('locks_removed') or 0) >= removed):
+        try:
+            b2.doc.Close(False)
+        except Exception:
+            pass
+        return b
+    try:
+        b.doc.Close(False)
+    except Exception:
+        pass
+    b2.report.setdefault('constraints', {})['stand_ins'] = {'refused': len(refused), 'removed': removed}
+    return b2
+
+
 def array_states(D, count):
     """(names of the parameters that drive an array, number of arrays whose state is not known). Fixed, driven
     and unreadable are kept apart: an array that could not be read is never reported as driven by an
@@ -185,6 +217,7 @@ def rebuild_package(app, pkg_dir, out_dir=None, save=True, progress=None):
                 D['family_flags']['FAMILY_WORK_PLANE_BASED'] = 1
                 D['family_flags']['FAMILY_ALWAYS_VERTICAL'] = 0
             b = build_family(app, D, pkg_dir, docs, tweaks=tweaks)
+            b = _stand_in_fallback(app, D, pkg_dir, docs, b)
             if name in wp:
                 b.report['limits'].append('made work-plane based so it can sit tilted in its parent')
             if fams[name].get('arrays'):

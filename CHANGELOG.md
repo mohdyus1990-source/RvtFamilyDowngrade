@@ -10,6 +10,11 @@
 - Arrays are exported as fixed, driven or unread, with their members. A labelled dimension between groups is
   always a lost driver.
 - One formula reader for order and renaming; a formula that can be read two ways is reported.
+- Fifth review: a constraint on a full circle needs the whole circle; a constraint and its copies are made all
+  or nothing; a picked sweep path has an identity in the package and a binding that is only by position is
+  NOT CHECKED; after a join, references are matched one to one against the original's.
+- Stand-ins for automatic sketch dimensions are off by default and used only when a type is refused or a lock
+  has to be removed without them.
 - FAIL for: missing type, type Revit refuses, changed or shifted geometry, form not rebuilt, element deleted by
   Revit, any connector difference (count, size, position, direction, shape, system, flow), missing parameter,
   changed shared GUID, lost formula, lost parameter link, lost or removed driving dimension, wrong or moved

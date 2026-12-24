@@ -139,3 +139,18 @@ All five packages were exported again (the export now records face area and arra
 The private family fails on one part only: an array driven by a parameter. Not run in this round: the buttons,
 a save, a reopen, a second run on the same package, Revit 2023, a project connection test, a flex of single
 parameters.
+
+## After the fifth review - 24 Dec 2026 (export Revit 2026.4, rebuild Revit 2024.3, in memory, nothing saved)
+
+Offline: `tests/test_verdict.py` 128 of 128, `tests/test_repair.py` 45 of 45, `tests/test_binding.py` 89 of 89.
+
+| Family | Result | Types | Connectors | Note |
+|---|---|---|---|---|
+| OS2 Controller | WARNING | 3 of 3 | 3 of 3 | built without stand-ins |
+| OS2 30,60,90A PSU | WARNING | 4 of 4 | 8 of 8 | built without stand-ins |
+| OS2 MCP | WARNING | 3 of 3 | 3 of 3 | first build needed a lock removed and came out 12 to 13 % too large; rebuilt with stand-ins |
+| Standard AT12 | WARNING | 1 of 1 | none | |
+| private family, 5 parts | FAIL | 1 of 1 each | 2 of 2 on two parts | driven array FAIL; stock flange NOT CHECKED (locks bound by position) |
+
+Not run: the buttons, a save, a reopen, a second run on the same package, Revit 2023, a project connection
+test, a flex of single parameters.
