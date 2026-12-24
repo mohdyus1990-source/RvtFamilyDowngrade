@@ -117,6 +117,31 @@ def _needs_work_plane(manifest, pkg_dir):
     return out
 
 
+def array_states(D, count):
+    """(names of the parameters that drive an array, number of arrays whose state is not known). Fixed, driven
+    and unreadable are kept apart: an array that could not be read is never reported as driven by an
+    invented parameter, and never as fixed."""
+    info = D.get('array_info')
+    driven = []; unknown = 0
+    if info is not None:
+        for a in info:
+            if a.get('state') == 'driven' and a.get('label'):
+                driven.append(a['label'])
+            elif a.get('state') != 'fixed':
+                unknown += 1
+        unknown += max(0, count - len(info))
+        return driven, unknown
+    labs = D.get('array_labels')            # packages made before array_info: only labels were recorded
+    if labs is None:
+        return [], count
+    for lab in labs:
+        if lab:
+            driven.append(lab)
+        else:
+            unknown += 1                    # the label could not be read
+    return driven, unknown
+
+
 def rebuild_package(app, pkg_dir, out_dir=None, save=True, progress=None):
     """Rebuild every family bottom-up. Children are saved to <out>/Nested, the master to <out>.
     With save=False the documents are left open (returned) for checking."""
@@ -164,12 +189,11 @@ def rebuild_package(app, pkg_dir, out_dir=None, save=True, progress=None):
                 b.report['limits'].append('made work-plane based so it can sit tilted in its parent')
             if fams[name].get('arrays'):
                 b.report['limits'].append('%d array(s) rebuilt as fixed geometry' % fams[name]['arrays'])
-                labs = D.get('array_labels')
-                if labs is None:
-                    b.report['arrays_unknown'] = fams[name]['arrays']
-                else:
-                    for lab in labs:
-                        b.report.setdefault('arrays_driven', []).append(lab or 'a parameter that could not be read')
+                driven, unknown = array_states(D, fams[name]['arrays'])
+                if driven:
+                    b.report['arrays_driven'] = driven
+                if unknown:
+                    b.report['arrays_unknown'] = unknown
             b.report['export_warnings'] = fams[name].get('warnings', [])
             refs[name] = D.get('fingerprint')
             renames[name] = getattr(b, 'type_rename', {})

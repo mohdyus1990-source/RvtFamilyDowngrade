@@ -3,6 +3,13 @@
 ## 0.2.2 - Verified Downgrade (branch `v0.2.2`, not released; in-memory tests in Revit 2024 only)
 
 - Result is now PASS, WARNING, FAIL or NOT CHECKED. Nothing tested is never PASS.
+- Fourth review: a constraint is bound only to a proven owner. Radius labels need the whole circle; curve ends
+  are found by position; picked-path owners come from the package; faces at the same place are told apart by
+  join group and area or not bound. What cannot be confirmed is NOT CHECKED.
+- Stand-in dimensions need a confirmed reference-line end and are undone if anything moves.
+- Arrays are exported as fixed, driven or unread, with their members. A labelled dimension between groups is
+  always a lost driver.
+- One formula reader for order and renaming; a formula that can be read two ways is reported.
 - FAIL for: missing type, type Revit refuses, changed or shifted geometry, form not rebuilt, element deleted by
   Revit, any connector difference (count, size, position, direction, shape, system, flow), missing parameter,
   changed shared GUID, lost formula, lost parameter link, lost or removed driving dimension, wrong or moved

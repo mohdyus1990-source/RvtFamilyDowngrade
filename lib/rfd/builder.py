@@ -99,6 +99,95 @@ def size_formula_matches(src, formula, times_two):
     return any(re.match(q, formula or '') for q in pats)
 
 
+_OPS = set('+-*/^=<>(),[]"')
+
+
+def _bare_ok(name):
+    """Can this parameter name stand in a formula without brackets? Not when it contains an operator or is
+    only a number: Revit itself writes such a name in square brackets."""
+    if not name or any(ch in _OPS for ch in name):
+        return False
+    try:
+        float(name)
+        return False
+    except ValueError:
+        return True
+
+
+def formula_tokens(f, names):
+    """Split a formula into (kind, text, parameter name or None). The one reading used for both finding what
+    a formula depends on and renaming. kind: 'quote' (text in double quotes: a value or a lookup column),
+    'bracket' ([Name], always a parameter reference), 'number' (a literal with any unit after it), 'name'
+    (a parameter written without brackets) and 'other'.
+    - A name in brackets is matched exactly.
+    - Without brackets only names made of letters, digits, spaces and the like are matched, longest first and
+      as whole words. A name containing an operator, or that is only a number, never matches without brackets.
+    - A number is a literal, and the word straight after it is its unit ("0 V", "10 mm"), not a parameter.
+    - A double quote straight after a digit is an inch mark, not the start of quoted text."""
+    names = sorted([n for n in names if _bare_ok(n)], key=lambda n: -len(n))
+    wordch = lambda ch: ch.isalnum() or ch == '_'
+    out = []
+    i = 0
+    L = len(f)
+    while i < L:
+        ch = f[i]
+        if ch == '"':
+            if i > 0 and f[i - 1].isdigit():
+                out.append(('other', ch, None)); i += 1         # inches
+                continue
+            j = f.find('"', i + 1)
+            j = L - 1 if j < 0 else j
+            out.append(('quote', f[i:j + 1], None)); i = j + 1
+            continue
+        if ch == '[':
+            j = f.find(']', i + 1)
+            if j > 0:
+                out.append(('bracket', f[i:j + 1], f[i + 1:j])); i = j + 1
+                continue
+        boundary = i == 0 or not wordch(f[i - 1])
+        if boundary and (ch.isdigit() or (ch == '.' and i + 1 < L and f[i + 1].isdigit())):
+            # a parameter name may start with a digit ("2nd Width"): a known name wins over a number
+            hit = None
+            for n in names:
+                if f.startswith(n, i) and (i + len(n) == L or not wordch(f[i + len(n)])):
+                    hit = n
+                    break
+            if hit is not None:
+                out.append(('name', hit, hit)); i += len(hit)
+                continue
+            j = i
+            while j < L and (f[j].isdigit() or f[j] == '.'):
+                j += 1
+            k = j
+            while k < L and f[k] == ' ':
+                k += 1
+            m = k
+            while m < L and (f[m].isalpha() or f[m] in "'\u00b0%\u00b2\u00b3"):
+                m += 1
+            # the unit: a word straight after the number - unless that word starts a longer known name
+            unit_end = j
+            if m > k:
+                word_is_name = False
+                for n in names:
+                    if f.startswith(n, k) and (k + len(n) == L or not wordch(f[k + len(n)])) and len(n) > m - k:
+                        word_is_name = True
+                if not word_is_name:
+                    unit_end = m
+            out.append(('number', f[i:unit_end], None)); i = unit_end
+            continue
+        if boundary:
+            hit = None
+            for n in names:
+                if f.startswith(n, i) and (i + len(n) == L or not wordch(f[i + len(n)])):
+                    hit = n
+                    break
+            if hit is not None:
+                out.append(('name', hit, hit)); i += len(hit)
+                continue
+        out.append(('other', ch, None)); i += 1
+    return out
+
+
 class Builder(object):
     PROBE_CONNECTOR = True
 
@@ -337,61 +426,41 @@ class Builder(object):
         return self.fm.get_Parameter(name)
 
     def _formula_for_here(self, f):
-        """Rewrite parameter names in a formula to the names used in the rebuilt family. Names are matched
-        longest first and only as whole names, so "Voltage" inside "Voltage Drop" is left alone."""
+        """Rewrite parameter names in a formula to the names used in the rebuilt family. Uses the same reading
+        of the formula as formula_refs (formula_tokens), so what is renamed is exactly what is depended on."""
         ren = self.report.get('param_rename') or {}
         if not ren:
             return f, []
-        names = sorted(self.src_param_names, key=lambda n: -len(n))
         out = []; used = []
-        i = 0
-        wordch = lambda ch: ch.isalnum() or ch == '_'
-        while i < len(f):
-            if f[i] == '"':
-                # quoted text (a value, a lookup column) is never a parameter reference
-                j = f.find('"', i + 1)
-                j = len(f) - 1 if j < 0 else j
-                out.append(f[i:j + 1]); i = j + 1
+        for kind, text, name in formula_tokens(f, self.src_param_names):
+            if name is None or name not in ren:
+                out.append(text)
                 continue
-            hit = None
-            if i == 0 or not wordch(f[i - 1]):
-                for n in names:
-                    if f.startswith(n, i) and (i + len(n) == len(f) or not wordch(f[i + len(n)])):
-                        hit = n
-                        break
-            if hit is None:
-                out.append(f[i]); i += 1
-                continue
-            new = ren.get(hit, hit)
-            if hit in ren:
-                used.append(hit)
-                bracketed = out and out[-1] == '[' and f[i + len(hit):i + len(hit) + 1] == ']'
-                if not bracketed and not all(wordch(ch) or ch == ' ' for ch in new):
-                    new = '[%s]' % new
-            out.append(new); i += len(hit)
+            new = ren[name]
+            used.append(name)
+            if kind == 'bracket' or not _bare_ok(new):
+                new = '[%s]' % new
+            out.append(new)
         return ''.join(out), used
 
     def formula_refs(self, f):
-        """Names of the original's parameters that a formula refers to (quoted text is skipped)."""
-        names = sorted(getattr(self, 'src_param_names', ()), key=lambda n: -len(n))
+        """Names of the original's parameters that a formula refers to."""
         out = set()
-        i = 0
-        wordch = lambda ch: ch.isalnum() or ch == '_'
-        while i < len(f):
-            if f[i] == '"':
-                j = f.find('"', i + 1)
-                i = (len(f) if j < 0 else j + 1)
-                continue
-            hit = None
-            if i == 0 or not wordch(f[i - 1]):
-                for n in names:
-                    if f.startswith(n, i) and (i + len(n) == len(f) or not wordch(f[i + len(n)])):
-                        hit = n
-                        break
-            if hit is None:
-                i += 1
-            else:
-                out.add(hit); i += len(hit)
+        for kind, text, name in formula_tokens(f, getattr(self, 'src_param_names', ())):
+            if name is not None:
+                out.add(name)
+        return out
+
+    def formula_doubts(self, f):
+        """Places where a formula could be read two ways: text that spells a parameter name containing an
+        operator ("Gross-Net") without brackets. Revit writes such a name in brackets, so the text is read as
+        an expression; it is reported so a wrong order of formulas is not silent."""
+        names = [n for n in getattr(self, 'src_param_names', ()) if not _bare_ok(n)]
+        out = []
+        plain = ''.join(t for k, t, n in formula_tokens(f, ()) if k not in ('quote', 'bracket'))
+        for n in names:
+            if n in plain:
+                out.append(n)
         return out
 
     def formulas_in_order(self):
@@ -417,9 +486,17 @@ class Builder(object):
         while left:
             ready = [t for t in left if not ((t[3] & have) - done - set([t[0]]))]
             if not ready:
-                ready = left[:1]        # a cycle: keep the original order
+                # Revit does not allow formulas that depend on each other in a circle, so this means the
+                # formulas were read wrongly. Keep the original order for the rest and say so.
+                self.report.setdefault('formula_doubts', []).append(
+                    'the order of %d formula(s) could not be worked out (%s)' % (len(left), ', '.join(sorted(str(t[0]) for t in left))))
+                ready = list(left)
             for t in ready:
                 out.append((t[1], t[2])); done.add(t[0]); left.remove(t)
+        for nm, fp, f, refs in items:
+            for n in self.formula_doubts(f):
+                self.report.setdefault('formula_doubts', []).append(
+                    'formula of "%s" contains the text "%s", which is also the name of a parameter; it was read as an expression' % (nm, n))
         return out
 
     def set_formulas(self):
@@ -958,7 +1035,9 @@ class Builder(object):
                 self.report['forms_fail'].append('%s %s: %s' % (fd['kind'], fd['id'], str(ex).split('\n')[0][:200]))
 
     # ---------- faces ----------
-    def find_face(self, origin, normal, elements=None, tol=1e-4, near=0.0):
+    def find_face(self, origin, normal, elements=None, tol=1e-4, near=0.0, hits=None):
+        """The planar face at `origin` facing `normal`. With a list passed as `hits`, every face exactly there
+        is collected in it (two solids can have a face at the same place) and the first is returned."""
         opt = Options(); opt.ComputeReferences = True
         best = None
         els = elements if elements is not None else list(self.form_map.values())
@@ -1000,11 +1079,16 @@ class Builder(object):
                     ir = f.Project(origin - f.FaceNormal.Multiply((origin - f.Origin).DotProduct(f.FaceNormal)))
                     lat = ir.Distance if ir is not None else 1e3
                     if off < tol and lat < tol:
-                        return f
+                        if hits is None:
+                            return f
+                        hits.append(f)
+                        continue
                     if off < tol and (best is None or lat < best[0]):
                         best = (lat, f)
                     elif near and off + lat < near and (best is None or off + lat < best[0]):
                         best = (off + lat, f)
+        if hits:
+            return hits[0]
         return best[1] if best is not None else None
 
     # ---------- nested ----------

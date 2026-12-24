@@ -643,7 +643,7 @@ def verdict(report, ref, new, rename=None, note=None):
         _issue(issues, 'FAIL', 'An array whose number of members follows "%s" was rebuilt as fixed copies. The count will not '
                'change with the parameter.' % m, 'Use this family only at its present size, or make the array again in the family editor.')
     if report.get('arrays_unknown'):
-        nc.append('%d array(s) were rebuilt as fixed copies, and the package does not say whether a parameter drives them. ' % report['arrays_unknown'] + A_EXPORT)
+        nc.append('%d array(s) were rebuilt as fixed copies, and whether a parameter drives them is not known (not recorded, or it could not be read). ' % report['arrays_unknown'] + A_EXPORT)
     for m in report.get('params_fail', []):
         _issue(issues, 'FAIL', 'Parameter not created: %s' % m, A_PARAM)
     for m in report.get('assoc_fail', []):
@@ -659,6 +659,18 @@ def verdict(report, ref, new, rename=None, note=None):
         _issue(issues, 'FAIL', 'Driving dimension not rebuilt: %s' % m, A_DRIVE)
     for m in c.get('host_unverified', []):
         nc.append('Constraint to the host face of the template could not be rebuilt or confirmed: %s' % m)
+    for m in c.get('unverified', []):
+        nc.append('Not confirmed while rebuilding constraints: %s.' % m)
+    if c.get('prejoin_unread'):
+        _issue(issues, 'WARNING', '%d lock(s) hold a face that Join / Cut Geometry removed. They were made before the join and still '
+               'exist, but what they are attached to cannot be read back; only the saved types show that they work.' % c['prejoin_unread'],
+               'Flex the family (change each driving parameter) and check that the joined or cut shape follows.')
+    if c.get('auto_moved'):
+        _issue(issues, 'WARNING', '%d automatic sketch dimension(s) of the original were left out because adding them '
+               'moved geometry.' % c['auto_moved'], 'Flex the family (change each driving parameter) and check that the shape follows.')
+    for m in report.get('formula_doubts', []):
+        _issue(issues, 'WARNING', 'A formula could be read in two ways: %s.' % m,
+               'Open Family Types and check that the values of this formula are right in every type.')
     for m in c.get('planes_failed', []):
         _issue(issues, 'FAIL', 'Reference plane not rebuilt: %s' % m, A_DRIVE)
     for m in c.get('auto_failed', []):

@@ -121,3 +121,21 @@ See `CODEX_RESPONSE_v022.md`. With the volume tolerance tightened, OS2 MCP first
 short): three locks sat on faces that the join removes. Fixed by making those locks before the join.
 All four families: WARNING, all types and connectors verified, join/cut membership matches, no lock removed by
 repair in a root family. Offline: 101 of 101 and 12 of 12.
+
+## After the fourth review - 24 Dec 2026 (export Revit 2026.4, rebuild Revit 2024.3, in memory, nothing saved)
+
+Offline: `tests/test_verdict.py` 128 of 128, `tests/test_repair.py` 44 of 44, `tests/test_binding.py` 56 of 56.
+
+All five packages were exported again (the export now records face area and array members) and rebuilt.
+
+| Family | Result | Types | Connectors | Locks not rebuilt or lost | Stand-ins kept / left out |
+|---|---|---|---|---|---|
+| OS2 Controller | WARNING | 3 of 3 | 3 of 3 | 1 | 14 / 5 |
+| OS2 30,60,90A PSU | WARNING | 4 of 4 | 8 of 8 | 1 | 6 / 2 |
+| OS2 MCP | WARNING | 3 of 3 | 3 of 3 | 1 | 17 / 8 |
+| Standard AT12 | WARNING | 1 of 1 | none | 2 | none |
+| private family, 5 parts | FAIL | 1 of 1 each | 2 of 2 on two parts | 10 on one part, 1 on another | none |
+
+The private family fails on one part only: an array driven by a parameter. Not run in this round: the buttons,
+a save, a reopen, a second run on the same package, Revit 2023, a project connection test, a flex of single
+parameters.

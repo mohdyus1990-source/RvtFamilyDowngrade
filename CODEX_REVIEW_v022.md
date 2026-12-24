@@ -3,8 +3,38 @@
 Date: 24 Dec 2026. Branch `v0.2.2`; the head is the commit that carries this file. Baseline: `main` at `85bd1ea`
 (0.2.1). `main` is not changed. Nothing is released.
 
-This replaces the first review request. The history of the three earlier reviews and what was done about each
+This replaces the first review request. The history of the four earlier reviews and what was done about each
 is in `CODEX_RESPONSE_v022.md`.
+
+## Fifth review: what changed since `17ca6ff`
+
+The fourth review (HOLD) found that a constraint could be attached to the wrong thing while the saved types
+still matched. Every finding is fixed; the table, the regression for each, and what the live run showed are in
+the last section of `CODEX_RESPONSE_v022.md`. In short:
+
+- A radius label is made only on arcs proven to be the whole circle, once, in one group that is rolled back
+  unless every label exists (`circle_cover`, `_radial`).
+- A curve end is found by position; owners of a picked line are mapped from the package, not searched
+  (`end_index`, `_sketch_targets`, `_twins`).
+- The array shortcut needs proven membership of one array and never applies to a label (`same_array`,
+  `array_info`, `array_states`).
+- Stand-in dimensions need a confirmed line end and are rolled back if any recorded point moves (`positions`,
+  `moved`). Live, this guard left out 2, 5 and 8 dimensions on three families; the largest move was 16 mm.
+- One formula reader for dependencies and renaming (`formula_tokens`).
+- Faces at the same place are told apart by join group and area or not bound at all (`_strict_face`);
+  constraints made before the join are read back after it (`attached`).
+- Counts made before the join are carried raw (`pre_raw`).
+
+New test file: `tests/test_binding.py`. Totals: 128, 44 and 56, none wrong.
+
+Questions for this review:
+
+1. `_twins`: when a model line has several proven owners, every owner gets the constraint. Is that the right
+   reading of the original, or can it over-constrain?
+2. A lock on a face removed by the join is now WARNING ("cannot be read back"). Should it be NOT CHECKED?
+3. The stand-in guard fired on confirmed line ends. Should stand-in dimensions be dropped altogether, now that
+   every type switches without the ones left out?
+4. An EQ between proven members of one array is counted with the array, not as a lost EQ. Acceptable?
 
 ## What to decide
 
@@ -81,12 +111,13 @@ not been clicked.
 
 ## How to check
 
-- `python3 tests/test_verdict.py` and `python3 tests/test_repair.py`.
+- `python3 tests/test_verdict.py`, `python3 tests/test_repair.py` and `python3 tests/test_binding.py`.
 - Read order: `verify.compare` and `verify.verdict`; `constraints.rebuild`, `_direct_sketch`, `_radial`, `audit`,
   `flex_repair`; `builder.formulas_in_order`, `build_connectors`, `late_planes`; `package.build_family`.
 
 ## My own rating
 
-Rebuild and check: about 8 of 10. As a release: 7 of 10. I would merge after: a clean review, one more real
-save with the buttons clicked, and a public fixture for D and E. I would state the supported path as
-"Revit 2026 to Revit 2024" only.
+Rebuild and check: about 8 of 10. As a release: 7 of 10. Three rounds in a row found a way for a wrong binding
+to pass, each in code written the round before, so I do not claim this round is the last. I would release only
+as "compares saved types; flex and project behaviour not tested", for Revit 2026 to Revit 2024, after: a clean
+review, one real save with the buttons clicked, and a public fixture.

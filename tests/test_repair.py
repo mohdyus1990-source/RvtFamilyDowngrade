@@ -131,7 +131,7 @@ b.doc.FamilyCreate = object()
 b.D = {"dimensions": [{"id": 9, "label": "Width"}]}
 b.created_src = {1: 9}
 b.pre_built = {9}
-b.pre_rep = {"dims_ok": 1, "labels_ok": 1}
+b.pre_rep = {"dims_ok": 1, "labels_ok": 1}; b.pre_raw = {"dims_ok": 1, "labels_ok": 1}
 w.alive.remove(1)
 C.audit(b, b.pre_rep)
 final = C.rebuild(b)
@@ -140,10 +140,20 @@ check('driver lost before the join is in the final report, once, and not counted
       len(b.pre_rep["driving_lost"]) == 1 and len(final["driving_lost"]) == 1 and final["labels_ok"] == 0)
 w, b = world([EQ])
 b.doc.FamilyCreate = object(); b.D = {"dimensions": [{"id": 9, "equal": "True"}]}; b.created_src = {3: 9}
-b.pre_built = {9}; b.pre_rep = {"dims_ok": 1, "eq_ok": 1}
+b.pre_built = {9}; b.pre_rep = {"dims_ok": 1, "eq_ok": 1}; b.pre_raw = {"dims_ok": 1, "eq_ok": 1}
 w.alive.remove(3)
 C.audit(b, b.pre_rep); final = C.rebuild(b); C.audit(b, final)
 check('EQ lost before the join is in the final report, once', len(final["eq_lost"]) == 1 and final["eq_ok"] == 0)
+# two labelled dimensions made before the join, one lost: one is still counted (not zero)
+LAB2 = (11, 'Depth', set(), False)
+w, b = world([LAB, LAB2])
+b.doc.FamilyCreate = object(); b.D = {"dimensions": [{"id": 9, "label": "Width"}, {"id": 10, "label": "Depth"}]}
+b.created_src = {1: 9, 11: 10}; b.pre_built = {9, 10}
+b.pre_rep = {"dims_ok": 2, "labels_ok": 2}; b.pre_raw = {"dims_ok": 2, "labels_ok": 2}
+w.alive.remove(1)
+C.audit(b, b.pre_rep); final = C.rebuild(b); C.audit(b, final)
+check('two labels before the join, one lost: one loss, one still counted',
+      len(final["driving_lost"]) == 1 and final["labels_ok"] == 1 and final["dims_ok"] == 1)
 w, b = world([LAB, PLAIN])
 b.doc.FamilyCreate = object(); b.D = {"dimensions": []}; b.pre_built = set(); b.pre_rep = {}
 w.alive.remove(2)
@@ -198,9 +208,11 @@ C.flex_repair(b)
 check('register: when a constraint cannot be registered, no lock is removed', w.alive == {2} and b.flex['types_refused'] and b.flex['locks_removed'] == 0)
 
 A = lambda **k: dict({'class': 'LinearDimension', 'view': None, 'label': None, 'locked': False, 'equal': 'False',
-                      'refs': [{'t': 'refline'}, {'t': 'rp'}]}, **k)
+                      'refs': [{'t': 'refline', 'end': 0}, {'t': 'rp'}]}, **k)
 check('automatic: line end to plane, read as unlocked', C._is_auto(A()))
 check('not automatic: lock state unreadable', not C._is_auto(A(locked=None)))
+check('not automatic: the whole reference line, not an end', not C._is_auto(A(refs=[{'t': 'refline', 'end': None}, {'t': 'rp'}]))
+      and not C._is_auto(A(refs=[{'t': 'refline'}, {'t': 'rp'}])))
 check('not automatic: two planes only', not C._is_auto(A(refs=[{'t': 'rp'}, {'t': 'rp'}])))
 check('not automatic: has a view', not C._is_auto(A(view='Front')))
 check('not automatic: locked', not C._is_auto(A(locked=True)))
@@ -225,7 +237,7 @@ class FP(object):
     def __init__(self, n):
         self.Id = n
         self.Definition = type('D', (object,), {'Name': n})
-bb2 = Builder.__new__(Builder)
+bb2 = Builder.__new__(Builder); bb2.report = {}
 names = ['Hub Radius', 'Hub Diameter', 'Nominal Diameter', 'Nominal Radius', 'Tick Size', 'Flange Outside Diameter']
 bb2.src_param_names = set(names)
 fps = dict((n, FP(n)) for n in names)
@@ -239,7 +251,19 @@ pos = dict((n, i) for i, n in enumerate(order))
 check('formulas: a formula is set after the formulas it reads', len(order) == 5 and pos['Nominal Diameter'] < pos['Hub Diameter'] < pos['Hub Radius']
       and pos['Nominal Diameter'] < pos['Flange Outside Diameter'] < pos['Tick Size'])
 bb2.formulas = [(fps['Hub Radius'], 'Hub Diameter / 2'), (fps['Hub Diameter'], 'Hub Radius * 2')]
-check('formulas: a cycle does not hang', len(bb2.formulas_in_order()) == 2)
+check('formulas: a cycle does not hang, and is reported', len(bb2.formulas_in_order()) == 2 and bb2.report.get('formula_doubts'))
+# one reading for dependencies and for renaming
+T = Builder.__new__(Builder); T.report = {'param_rename': {'2': '2 (family)', 'Net': 'Net (family)'}}
+T.src_param_names = {'2', 'Flow', 'Gross-Net', 'Gross', 'Net', 'V', '2nd Width'}
+check('formula: a number is not the parameter named "2"', T.formula_refs('Flow / 2') == {'Flow'} and T._formula_for_here('Flow / 2')[0] == 'Flow / 2')
+check('formula: the parameter named "2" in brackets is one', T.formula_refs('Flow / [2]') == {'Flow', '2'} and T._formula_for_here('Flow / [2]')[0] == 'Flow / [2 (family)]')
+check('formula: Gross-Net read the same with and without spaces', T.formula_refs('Gross-Net') == {'Gross', 'Net'} == T.formula_refs('Gross - Net'))
+check('formula: [Gross-Net] is the one parameter', T.formula_refs('[Gross-Net] * 2') == {'Gross-Net'})
+check('formula: the two readings of Gross-Net are flagged', T.formula_doubts('Gross-Net') == ['Gross-Net'] and not T.formula_doubts('[Gross-Net]') and not T.formula_doubts('Gross - Net'))
+check('formula: renaming follows the same reading', T._formula_for_here('Gross-Net')[0] == 'Gross-[Net (family)]')
+check('formula: a unit after a number is not a parameter', T.formula_refs('if(Flow > 0 V, 1, 2)') == {'Flow'} and T.formula_refs('V * 2') == {'V'})
+check('formula: an inch mark does not start quoted text', T.formula_refs('Flow + 6" + Net') == {'Flow', 'Net'})
+check('formula: a name that starts with a digit', T.formula_refs('2nd Width / 2') == {'2nd Width'})
 check('formulas: a name inside quotes is not a dependency', bb2.formula_refs('if(Tick Size > 1, "Hub Radius", "x")') == set(['Tick Size']))
 print('\n%d wrong' % bad)
 sys.exit(1 if bad else 0)

@@ -208,6 +208,12 @@ case('9 driver unset in original, has a value after rebuild', 'FAIL', ref=mod(la
 case('9 other value unset in original, has a value after rebuild', 'WARNING', ref=mod(lambda f: f['types']['A']['params'].pop('Weight')))
 # ---- arrays
 case('array driven by a parameter, rebuilt as fixed copies', 'FAIL', arrays_driven=['Array'], limits=['1 array(s) rebuilt as fixed geometry'])
+case('array whose state could not be read', 'NOT CHECKED', arrays_unknown=1, limits=['1 array(s) rebuilt as fixed geometry'])
+case('a constraint reference that could not be confirmed', 'NOT CHECKED', constraints={'unverified': ['Radius: 1 curve(s) of the profile could not be read']})
+case('lost driver and an unconfirmed reference: FAIL wins', 'FAIL', constraints={'unverified': ['x'], 'driving_lost': ['Radius (dimension inside a sketch)']})
+case('lost driver stays FAIL when an array is counted elsewhere', 'FAIL', constraints={'driving_lost': ['Width (reference kind not supported)'], 'array_dims_skipped': 1})
+case('stand-in dimension left out because it moved geometry', 'WARNING', constraints={'auto_moved': 1})
+case('formula that could be read two ways', 'WARNING', formula_doubts=['formula of "A" contains the text "Gross-Net"'])
 case('array, driver not recorded in the package', 'NOT CHECKED', arrays_unknown=1, limits=['1 array(s) rebuilt as fixed geometry'])
 case('array with a fixed count', 'WARNING', limits=['1 array(s) rebuilt as fixed geometry'], constraints={'array_dims_skipped': 3})
 def ren(f):

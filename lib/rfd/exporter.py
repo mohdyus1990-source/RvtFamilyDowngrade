@@ -90,7 +90,12 @@ class _Exporter(object):
         except Exception:
             return None
         if isinstance(g, PlanarFace):
-            return {'origin': xyz(g.Origin), 'normal': xyz(g.FaceNormal)}
+            d = {'origin': xyz(g.Origin), 'normal': xyz(g.FaceNormal)}
+            try:
+                d['area'] = g.Area         # tells two faces at the same place apart
+            except Exception:
+                pass
+            return d
         if isinstance(g, CylindricalFace):
             # a curved face (profile arc): found again by radius, axis and a point on it
             try:
@@ -256,15 +261,31 @@ class _Exporter(object):
         data['forms'] = forms
         data['arrays'] = FilteredElementCollector(doc).OfClass(BaseArray).GetElementCount()
         # an array whose number of members is driven by a parameter: the count cannot follow it after the rebuild
-        labels = []
+        # state: 'driven' (a parameter sets the number of members), 'fixed', or 'unread' (could not be read:
+        # never reported as fixed or as driven). members: the ids a dimension between its members refers to.
+        info = []
         for ar in FilteredElementCollector(doc).OfClass(BaseArray):
+            a = {'id': eid(ar.Id), 'state': 'unread', 'label': None, 'members': [], 'members_read': False}
             try:
                 lab = ar.Label
-                if lab is not None:
-                    labels.append(lab.Definition.Name)
+                if lab is None:
+                    a['state'] = 'fixed'
+                else:
+                    a['label'] = lab.Definition.Name
+                    a['state'] = 'driven'
             except Exception:
-                labels.append(None)
-        data['array_labels'] = labels
+                pass
+            try:
+                ids = []
+                for getter in ('GetOriginalMemberIds', 'GetCopiedMemberIds'):
+                    for i in getattr(ar, getter)():
+                        ids.append(eid(i))
+                a['members'] = ids
+                a['members_read'] = True
+            except Exception:
+                pass
+            info.append(a)
+        data['array_info'] = info
 
     def curves(self, data):
         doc = self.doc
