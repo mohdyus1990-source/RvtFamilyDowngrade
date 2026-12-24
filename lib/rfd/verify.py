@@ -237,6 +237,34 @@ def fingerprint(doc, strict=False):
     return {'types': res, 'types_total': len(types), 'param_facts': facts, 'combos': combos, 'combo_sets': combo_sets, 'schema': SCHEMA}
 
 
+def norm_formula(f):
+    """A formula for comparison: spacing around operators does not matter, but quoted text and spaces inside
+    a name do, so they are kept."""
+    f = f or ''
+    out = []
+    i = 0
+    ops = '+-*/^(),<>='
+    while i < len(f):
+        ch = f[i]
+        if ch == '"':
+            j = f.find('"', i + 1)
+            j = len(f) - 1 if j < 0 else j
+            out.append(f[i:j + 1]); i = j + 1
+            continue
+        if ch.isspace():
+            k = i
+            while k < len(f) and f[k].isspace():
+                k += 1
+            prev = out[-1][-1] if out else ''
+            nxt = f[k] if k < len(f) else ''
+            if prev and nxt and prev not in ops and nxt not in ops:
+                out.append(' ')        # a space inside a name, or between two words
+            i = k
+            continue
+        out.append(ch); i += 1
+    return ''.join(out)
+
+
 def _close(a, b, rel, ab):
     return abs(a - b) <= max(ab, rel * max(abs(a), abs(b)))
 
@@ -357,6 +385,13 @@ def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None, 
                            'so a clean result cannot be confirmed. ' + A_EXPORT)
     if new.get('schema', SCHEMA) < SCHEMA:
         not_checked.append('The rebuilt family was measured without a record of unreadable values.')
+    for side, fpx in (('package', ref), ('rebuilt family', new)):
+        if fpx.get('schema', 1) > SCHEMA:
+            not_checked.append('The %s was measured by a newer version of the add-in than this one. Update the add-in.' % side)
+        elif fpx.get('schema', 1) == SCHEMA:
+            for tn, tv in (fpx.get('types') or {}).items():
+                if isinstance(tv, dict) and 'error' not in tv and ('unread_params' not in tv or 'geom_unread' not in tv):
+                    not_checked.append('The %s has no record of unreadable values for type "%s".' % (side, tn if tn.strip() else '(unnamed type)'))
     if old_schema:
         not_checked.append('Connector direction, shape, system and flow, nested family positions, text values and '
                            'parameter GUID/formula/reporting: the package was exported by an older version. ' + A_EXPORT)
@@ -502,6 +537,17 @@ def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None, 
                 _issue(issues, sev, 'Type "%s": parameter "%s" is %s, the original is %s%s.'
                        % (shown, p, round(w, 5), round(v, 5), ' (this parameter drives geometry)' if sev == 'FAIL' else ''),
                        A_PARAM if sev == 'FAIL' else A_REVIEW)
+        back = dict((v2, k2) for k2, v2 in prename.items())
+        rfacts = ref.get('param_facts')
+        for p, w in n.get('params', {}).items():
+            p0 = back.get(p, p)
+            if p0 in r.get('params', {}) or p0 in (r.get('unread_params') or []):
+                continue
+            if rfacts is not None and p0 in rfacts:
+                # the parameter exists in the original but had no value in this type
+                sev = 'FAIL' if (p0 in driving or p in driving) else 'WARNING'
+                _issue(issues, sev, 'Type "%s": parameter "%s" is %s, the original has no value.' % (shown, p, round(float(w), 5)),
+                       A_PARAM if sev == 'FAIL' else A_REVIEW)
         for p0, v in (r.get('texts') or {}).items():
             p = prename.get(p0, p0)
             w = (n.get('texts') or {}).get(p)
@@ -542,8 +588,8 @@ def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None, 
                     _issue(issues, 'FAIL', 'Parameter "%s" changed between instance and type.' % p, A_PARAM)
             if a.get('reporting') != b.get('reporting'):
                 _issue(issues, 'FAIL', 'Parameter "%s": reporting setting differs.' % p, A_PARAM)
-            fa = (a.get('formula') or '').replace(' ', '')
-            fb = (b.get('formula') or '').replace(' ', '')
+            fa = norm_formula(a.get('formula'))
+            fb = norm_formula(b.get('formula'))
             if fa and not fb:
                 _issue(issues, 'FAIL', 'Parameter "%s" lost its formula (%s).' % (p, a.get('formula')), A_PARAM)
             elif fa != fb:

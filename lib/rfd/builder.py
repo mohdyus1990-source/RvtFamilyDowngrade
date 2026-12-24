@@ -87,6 +87,18 @@ def _loop_groups(loops):
     return groups
 
 
+def size_formula_matches(src, formula, times_two):
+    """True when `formula` is exactly the parameter `src` times two (or divided by two). The name is matched
+    as written - spaces and case count - so "Nominal Radius" never matches a formula on "NominalRadius"."""
+    import re
+    nm = r'(?:\[%s\]|%s)' % (re.escape(src), re.escape(src))
+    if times_two:
+        pats = [r'^\s*%s\s*\*\s*2\s*$' % nm, r'^\s*2\s*\*\s*%s\s*$' % nm]
+    else:
+        pats = [r'^\s*%s\s*/\s*2\s*$' % nm]
+    return any(re.match(q, formula or '') for q in pats)
+
+
 class Builder(object):
     PROBE_CONNECTOR = True
 
@@ -649,13 +661,10 @@ class Builder(object):
         here = fp.Definition.Name
         if not all(ch.isalnum() or ch in ' _' for ch in here):
             here = '[%s]' % here
-        want = (form % src).replace(' ', '').lower()
-        alt = ('2*%s' % src).replace(' ', '').lower() if '* 2' in form else want
         target = None
         # formulas are set at the end of the build, so match on the exported formulas
         for pd in self.D['parameters']:
-            f = (pd.get('formula') or '').replace(' ', '').lower()
-            if f in (want, alt) and bool(pd.get('instance')) == fp.IsInstance:
+            if size_formula_matches(src, pd.get('formula') or '', '* 2' in form) and bool(pd.get('instance')) == fp.IsInstance:
                 target = self.param(pd['name'])
                 if target is not None:
                     break

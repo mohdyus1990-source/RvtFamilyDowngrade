@@ -24,7 +24,7 @@ def conn(o=(1, 0, 0)):
 def tp(vol=10.0, w=2.0):
     return {'volume': vol, 'solids': 1, 'bbox': [[0, 0, 0], [w, 1, 5]], 'connectors': [conn()],
             'nested': [{'family': 'Flange', 'type': 'Std', 'mirrored': False, 'origin': [1, 0, 0], 'bx': [1, 0, 0], 'bz': [0, 0, 1]}],
-            'params': {'Width': w, 'Weight': 12.0}, 'texts': {'Model': 'A1'}}
+            'params': {'Width': w, 'Weight': 12.0}, 'texts': {'Model': 'A1'}, 'unread_params': [], 'geom_unread': 0}
 def fp():
     return {'schema': 3, 'types_total': 2, 'combos': [2], 'combo_sets': [[1, 2]], 'types': {'A': tp(), 'B': tp(20.0, 4.0)},
             'param_facts': {'Model': {'instance': False, 'reporting': False, 'formula': None, 'shared': False, 'guid': None, 'builtin': False},
@@ -193,6 +193,19 @@ case('6 package groups disagree with the measured original', 'FAIL', ref=mod(lam
 case('6 original group members not recorded', 'NOT CHECKED', ref=mod(lambda f: f.pop('combo_sets')))
 case('7 driver deleted after it was made', 'FAIL', constraints={'driving_lost': ['Width (made, then deleted by Revit during a later step)']})
 case('7 constraint could not be registered', 'NOT CHECKED', constraints={'unregistered': 1})
+# ---- Codex review, 24 Dec (third)
+def form(f, txt):
+    f['param_facts']['Weight']['formula'] = txt
+case('8 formula: changed quoted text', 'WARNING', ref=mod(lambda f: form(f, 'if(Width > 9000 mm, "Fire Alarm", "A1")')),
+     new=mod(lambda f: form(f, 'if(Width > 9000 mm, "FireAlarm", "A1")')))
+case('8 formula: only spacing around operators differs', 'PASS', ref=mod(lambda f: form(f, 'Width*6')), new=mod(lambda f: form(f, 'Width * 6')))
+case('8 formula: space inside a name differs', 'WARNING', ref=mod(lambda f: form(f, 'Nominal Radius * 2')), new=mod(lambda f: form(f, 'NominalRadius * 2')))
+case('9 schema 3 type without read-error fields', 'NOT CHECKED', ref=mod(lambda f: f['types']['A'].pop('unread_params')))
+case('9 rebuilt type without read-error fields', 'NOT CHECKED', new=mod(lambda f: f['types']['B'].pop('geom_unread')))
+case('9 package from a newer version', 'NOT CHECKED', ref=mod(lambda f: f.update(schema=9)))
+case('9 driver unset in original, has a value after rebuild', 'FAIL', ref=mod(lambda f: f['types']['A']['params'].pop('Width')),
+     new=mod(lambda f: f['types']['A']['params'].update(Width=99.0)))
+case('9 other value unset in original, has a value after rebuild', 'WARNING', ref=mod(lambda f: f['types']['A']['params'].pop('Weight')))
 def ren(f):
     f['param_facts']['Weight (family)'] = f['param_facts'].pop('Weight')
     for t in f['types'].values():

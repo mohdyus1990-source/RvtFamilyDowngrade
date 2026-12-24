@@ -486,24 +486,40 @@ def _drop_autos(b, ids):
 
 def audit(b, rep):
     """After a step that can delete elements: every rebuilt constraint must still exist. A missing driver
-    or EQ is recorded as lost (FAIL), a missing plain lock as a lost lock. Each loss is recorded once."""
-    seen = getattr(b, '_audited', None)
-    if seen is None:
-        seen = b._audited = set()
+    or EQ is a loss (FAIL), a missing plain lock a lost lock. The losses are kept on the builder, one per
+    rebuilt id, and written into whichever report is passed in, exactly once per report. So a loss found
+    during the pass before the join is still in the final report."""
+    log = getattr(b, 'loss_log', None)
+    if log is None:
+        log = b.loss_log = {}
     for cid, labelled, refs, conv in getattr(b, 'created_constraints', []):
-        if cid in seen:
+        if cid in log or b.doc.GetElement(ElementId(cid)) is not None:
             continue
-        if b.doc.GetElement(ElementId(cid)) is not None:
-            continue
-        seen.add(cid)
         if cid in getattr(b, 'removed_by_repair', set()):
-            continue
-        if labelled == 'EQ centring dimension':
-            rep.setdefault('eq_lost', []).append('equal (EQ) dimension: made, then deleted by Revit during a later step')
+            log[cid] = ('repair', labelled)
+        elif labelled == 'EQ centring dimension':
+            log[cid] = ('eq', labelled)
         elif labelled:
-            rep.setdefault('driving_lost', []).append('%s (made, then deleted by Revit during a later step)' % labelled)
+            log[cid] = ('driver', labelled)
         else:
+            log[cid] = ('lock', labelled)
+    done = rep.setdefault('loss_ids', [])
+    for cid in sorted(log):
+        if cid in done:
+            continue
+        done.append(cid)
+        kind, name = log[cid]
+        if kind == 'eq':
+            rep.setdefault('eq_lost', []).append('equal (EQ) dimension: made, then deleted by Revit during a later step')
+            rep['eq_ok'] = max(0, rep.get('eq_ok', 0) - 1)
+            rep['dims_ok'] = max(0, rep.get('dims_ok', 0) - 1)
+        elif kind == 'driver':
+            rep.setdefault('driving_lost', []).append('%s (made, then deleted by Revit during a later step)' % name)
+            rep['labels_ok'] = max(0, rep.get('labels_ok', 0) - 1)
+            rep['dims_ok'] = max(0, rep.get('dims_ok', 0) - 1)
+        elif kind == 'lock':
             rep['locks_lost'] = rep.get('locks_lost', 0) + 1
+            rep['locks_ok'] = max(0, rep.get('locks_ok', 0) - 1)
 
 
 def _is_auto(dim):

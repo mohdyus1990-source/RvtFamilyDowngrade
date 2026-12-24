@@ -110,3 +110,27 @@ step. It was unreported before.
 - 3b has no live fixture. No renamed parameter is linked to a connector in the test families.
 - Save through the button, twice, with reopen: not run. The result window's buttons: not clicked.
 - Per-driver flex test, project connection test, labelled-host fixture, other target versions: not done.
+
+---
+
+# Response to the independent review of 24 Dec 2026 (third)
+
+The hold is accepted. The three blockers and both coverage gaps are fixed. Offline: `tests/test_verdict.py` 119 of
+119, `tests/test_repair.py` 30 of 30. These fixes have not yet been re-run in Revit: a result window was open in
+Revit 2024 and blocked the run. The table says so per row.
+
+| Finding | Fix | Regression | Run in Revit |
+|---|---|---|---|
+| 1 A loss found before the join was dropped from the final report | Losses are kept on the builder, one per rebuilt id (`loss_log`), and written into every report passed to `audit`, once per report. Success counts are reduced by each loss | The reviewer's test, plus an EQ case and a plain-lock case, in `tests/test_repair.py` | no |
+| 2 Connector fallback reused another parameter's formula | `size_formula_matches`: the exported formula must be exactly this parameter times or divided by two, name matched as written. Otherwise a dedicated parameter and formula are generated | three `connector link:` cases against the production function | no (no pipe family) |
+| 3 Formula comparison ignored spaces in quoted text and names | `norm_formula` drops spacing around operators only; quoted text and spaces inside a name are kept | cases prefixed `8` | no |
+| Gap: schema 3 type without read-error fields, or a newer schema | Each measured type must carry `unread_params` and `geom_unread`; a schema newer than this build is NOT CHECKED | cases prefixed `9` | no |
+| Gap: unset in the original, value after rebuild | Compared in both directions: FAIL for a driver, WARNING otherwise | two cases prefixed `9` | no |
+
+## The other report in the local test folder
+
+The reviewer found a report for a family that is not one of the four test families. It is a private project
+family and is deliberately kept out of this repository, so it is not discussed here. It does show two things
+about the tool: the Export and Rebuild buttons, the save and the report have now run end to end once, and the
+result for that family is FAIL. The causes (labelled dimensions inside a revolve profile, EQ dimensions on a
+reference kind the exporter does not classify) are the next work item, to be reproduced on a public fixture.

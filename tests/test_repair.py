@@ -125,6 +125,31 @@ check('plain locks are not enough: all of them restored', w.alive == {1, 4, 5} a
 w, f = run([LAB, PLAIN], lambda alive: True)
 check('nothing refused: nothing touched', w.alive == {1, 2} and f['locks_removed'] == 0 and not f['types_refused'])
 
+# ---- a loss found in the pass before the join must still be in the final report, once
+w, b = world([LAB])
+b.doc.FamilyCreate = object()
+b.D = {"dimensions": [{"id": 9, "label": "Width"}]}
+b.created_src = {1: 9}
+b.pre_built = {9}
+b.pre_rep = {"dims_ok": 1, "labels_ok": 1}
+w.alive.remove(1)
+C.audit(b, b.pre_rep)
+final = C.rebuild(b)
+C.audit(b, final)
+check('driver lost before the join is in the final report, once, and not counted as rebuilt',
+      len(b.pre_rep["driving_lost"]) == 1 and len(final["driving_lost"]) == 1 and final["labels_ok"] == 0)
+w, b = world([EQ])
+b.doc.FamilyCreate = object(); b.D = {"dimensions": [{"id": 9, "equal": "True"}]}; b.created_src = {3: 9}
+b.pre_built = {9}; b.pre_rep = {"dims_ok": 1, "eq_ok": 1}
+w.alive.remove(3)
+C.audit(b, b.pre_rep); final = C.rebuild(b); C.audit(b, final)
+check('EQ lost before the join is in the final report, once', len(final["eq_lost"]) == 1 and final["eq_ok"] == 0)
+w, b = world([LAB, PLAIN])
+b.doc.FamilyCreate = object(); b.D = {"dimensions": []}; b.pre_built = set(); b.pre_rep = {}
+w.alive.remove(2)
+final = C.rebuild(b); C.audit(b, final)
+check('plain lock lost: one loss, no driver loss', final["locks_lost"] == 1 and not final["driving_lost"])
+
 P6, P7 = (6, False, set(), False), (7, False, set(), False)
 w, f = run([LAB, P6, P7], lambda alive: 6 not in alive, cascade={6: [7]})
 check('a plain lock that takes another plain lock with it: both counted', w.alive == {1} and f['locks_removed'] == 2)
@@ -190,5 +215,10 @@ check('formula: longer name left alone', F('Voltage Drop + Voltage') == 'Voltage
 check('formula: quoted text left alone', F('if(Voltage > 0 V, "Voltage", "Off")') == 'if([Voltage (family)] > 0 V, "Voltage", "Off")')
 check('formula: lookup column names left alone', F('size_lookup(Table, "Voltage", 0 V, Width)') == 'size_lookup(Table, "Voltage", 0 V, Width)')
 check('formula: already bracketed', F('[Voltage] / 3') == '[Voltage (family)] / 3')
+reuse = lambda src, formula, op='* 2': _B.size_formula_matches(src, formula, op == '* 2')
+check('connector link: same parameter reused', reuse('Nominal Radius', 'Nominal Radius * 2') and reuse('Nominal Radius', '2*[Nominal Radius]'))
+check('connector link: a different parameter is not reused', not reuse('Nominal Radius', 'NominalRadius * 2')
+      and not reuse('Nominal Radius', 'nominal radius * 2') and not reuse('Nominal Radius', 'Nominal Radius 2 * 2'))
+check('connector link: divide form', reuse('Main Diameter', '[Main Diameter] / 2', '/ 2') and not reuse('Main Diameter', 'Main Diameter * 2', '/ 2'))
 print('\n%d wrong' % bad)
 sys.exit(1 if bad else 0)
