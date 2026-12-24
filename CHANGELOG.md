@@ -15,6 +15,9 @@
   NOT CHECKED; after a join, references are matched one to one against the original's.
 - Stand-ins for automatic sketch dimensions are off by default and used only when a type is refused or a lock
   has to be removed without them.
+- Sixth review: an unreadable curve next to a match is NOT CHECKED; identity is never mixed with position and
+  an inferred binding is listed; reference-line ends by position; levels by elevation; faces and planes
+  checked by place after a join; two builds are measured and compared before one is kept.
 - FAIL for: missing type, type Revit refuses, changed or shifted geometry, form not rebuilt, element deleted by
   Revit, any connector difference (count, size, position, direction, shape, system, flow), missing parameter,
   changed shared GUID, lost formula, lost parameter link, lost or removed driving dimension, wrong or moved

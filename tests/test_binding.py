@@ -232,13 +232,13 @@ for order in ((1, 2), (2, 1)):
     for k in order:
         fm[k] = Form(PathSketch=[pa if k == 1 else pb])
     w, b = builder(fm, D={'forms': [SWEEP(1), SWEEP(2)]})
-    check('path: two sweeps picked at one place, map order %s: package order, both get it, reported as by position' % (order,),
-          C._sketch_curve(b, REF) is pa and C._twins(b, REF) == [pb] and getattr(b, 'unverified', None))
+    check('path: two sweeps picked at one place and no identity, map order %s: not resolved, reported' % (order,),
+          C._sketch_curve(b, REF) is None and C._twins(b, REF) == [] and getattr(b, 'unverified', None))
 # the picked model line itself is also rebuilt: it is found by id and gets the constraint too
 free = El(FLine((0, 0, 0), (7, 0, 0)))
 w, b = builder({1: Form(PathSketch=[pa])}, free_map={50: free}, D={'forms': [SWEEP(1)]})
-check('line with locks, and a sweep picked at its place: the line by its id, the sweep path by descent, and that is reported',
-      C._sketch_curve(b, REF) is free and C._twins(b, REF) == [pa] and getattr(b, 'unverified', None))
+check('line with locks, and a sweep picked at its place: the line by its id only; that the sweep was left out is reported',
+      C._sketch_curve(b, REF) is free and C._twins(b, REF) == [] and getattr(b, 'unverified', None))
 # no owner recorded: two candidates at the same place cannot be told apart
 for order in ((1, 2), (2, 1)):
     fm = {}
@@ -252,8 +252,15 @@ check('path: one candidate and no owner recorded: bound, reported as by position
 # identity: the sweep whose path element is this very line
 IDSWEEP = lambda i, src: {'id': i, 'kind': 'Sweep', 'path_3d': [[LINE]], 'path_src': [src]}
 w, b = builder({1: Form(PathSketch=[pa]), 2: Form(PathSketch=[pb])}, D={'forms': [IDSWEEP(1, 50), IDSWEEP(2, 60)]})
-check('path: the owner by identity only - a second sweep at the same place with another path element is by descent',
-      C._sketch_curve(b, REF) is pa and C._twins(b, REF) == [pb] and getattr(b, 'unverified', None))
+check('path: the owner by identity only - a second sweep at the same place with another path element gets nothing, and that is reported',
+      C._sketch_curve(b, REF) is pa and C._twins(b, REF) == [] and getattr(b, 'unverified', None))
+w, b = builder({1: Form(PathSketch=[pa]), 2: Form(PathSketch=[pb])}, D={'forms': [IDSWEEP(1, 50), IDSWEEP(2, 50)]})
+check('path: two sweeps that share the path element: both are owners, proven', C._sketch_curve(b, REF) is pa and C._twins(b, REF) == [pb]
+      and not getattr(b, 'unverified', None))
+w, b = builder({1: Form(PathSketch=[pa])}, D={'forms': [SWEEP(1)]})
+C._sketch_curve(b, REF)
+check('path: one sweep picked there and no identity: bound, and the inferred owner is recorded',
+      C._sketch_curve(b, REF) is pa and b.inferred and b.inferred[0]['owner'] == 'sweep 1' and b.inferred[0]['reference'] == 50)
 far = {'type': 'Line', 'p0': [0, 5, 0], 'p1': [7, 5, 0]}
 w, b = builder({1: Form(PathSketch=[pa]), 2: Form(PathSketch=[pb])},
                D={'forms': [IDSWEEP(1, 50), {'id': 2, 'kind': 'Sweep', 'path_3d': [[far]], 'path_src': [60]}]})
@@ -355,26 +362,29 @@ check('ordinary circle lock: one readable half and nothing else is not the circl
 
 # ---------- one-to-one readback after the join ----------
 class PF(object):
-    def __init__(self, z): self.Origin = P(0, 0, z); self.FaceNormal = P(0, 0, 1)
+    """A planar face at height z. `far` puts its patch away from the origin (same plane, another place)."""
+    def __init__(self, z, far=False): self.Origin = P(0, 0, z); self.FaceNormal = P(0, 0, 1); self.far = far
+    def Project(self, o): return None if self.far else types.SimpleNamespace(Distance=abs(o.Z - self.Origin.Z))
 class Host(object):
     def __init__(self, i, faces): self.Id = i; self.faces = faces
     def GetGeometryObjectFromReference(self, rf): return self.faces.get(rf.key)
 class Rf(object):
     def __init__(self, host, key): self.ElementId = host; self.key = key
     def ConvertToStableRepresentation(self, doc): return '%s:%s' % (self.ElementId, self.key)
-def readback(refs, hosts, form_map=None, made=None):
+def readback(refs, hosts, form_map=None, made='same'):
     F0 = {'t': 'face', 'elem_id': 1, 'origin': [0, 0, 0], 'normal': [0, 0, 1]}
     F1 = {'t': 'face', 'elem_id': 2, 'origin': [0, 0, 1], 'normal': [0, 0, 1]}
     w, b = builder(form_map if form_map is not None else {1: Host(1, {}), 2: Host(2, {})}, D={'dimensions': [dict(WIDTH, refs=[F0, F1])]})
     C.PlanarFace = PF; C.FilteredElementCollector = lambda doc: types.SimpleNamespace(OfClass=lambda cls: [])
     b.created_constraints = [(101, 'Width', set(), False)]; b.created_src = {101: WIDTH['id']}; b.pre_built = {WIDTH['id']}
-    if made is not None:
-        b.created_reps = {101: made}
+    if made == 'same':
+        made = sorted(rf.ConvertToStableRepresentation(None) for rf in refs)
+    b.created_reps = {101: made}
     dim = types.SimpleNamespace(References=refs)
     b.doc.GetElement = lambda i: dim if i == 101 else hosts.get(i)
     C.attached(b, {})
     return bool(getattr(b, 'unverified', None))
-h1 = Host(1, {'a': PF(0), 'x': PF(0)}); h2 = Host(2, {'b': PF(1), 'c': PF(2)}); h3 = Host(3, {'s': PF(0)})
+h1 = Host(1, {'a': PF(0), 'x': PF(0), 'p': PF(0, far=True)}); h2 = Host(2, {'b': PF(1), 'c': PF(2)}); h3 = Host(3, {'s': PF(0)})
 hosts = {1: h1, 2: h2, 3: h3}
 check('readback: both faces, each on its own form and plane: confirmed', not readback([Rf(1, 'a'), Rf(2, 'b')], hosts))
 check('readback: no references', readback([], hosts))
@@ -385,6 +395,41 @@ check('readback: a face on a third plane', readback([Rf(1, 'a'), Rf(2, 'c')], ho
 check('readback: a face the join removed cannot be read back', readback([Rf(1, 'gone'), Rf(2, 'b')], hosts))
 check('readback: not the references it was made with', readback([Rf(1, 'a'), Rf(2, 'b')], hosts, made=['1:a', '2:zzz']))
 check('readback: the references it was made with', not readback([Rf(1, 'a'), Rf(2, 'b')], hosts, made=['1:a', '2:b']))
+check('readback: no record of what it was made on', readback([Rf(1, 'a'), Rf(2, 'b')], hosts, made=None))
+check('readback: a patch in the same plane of the same solid, away from the original place', readback([Rf(1, 'p'), Rf(2, 'b')], hosts))
+# a curved face: same radius and direction, axis moved sideways
+class CF(object):
+    def __init__(self, ax_x): self.Origin = P(ax_x, 0, 0); self.Axis = P(0, 0, 1); self.ax_x = ax_x
+    def get_Radius(self, i): return P(1, 0, 0)
+    def Project(self, o): return types.SimpleNamespace(Distance=abs(math.hypot(o.X - self.ax_x, o.Y) - 1.0))
+def cyl_fits(ax_x):
+    w, b = builder({1: Host(1, {})})
+    C.CylindricalFace = CF; C.FilteredElementCollector = lambda doc: types.SimpleNamespace(OfClass=lambda cls: [])
+    r = {'t': 'face', 'elem_id': 1, 'origin': [1, 0, 0], 'normal': [1, 0, 0], 'cyl': {'axis': [0, 0, 1], 'center': [0, 0, 0], 'radius': 1.0}}
+    return C.ref_fits(b, r, 1, CF(ax_x))
+check('readback: a curved face on its axis', cyl_fits(0.0) is True)
+check('readback: a curved face whose axis moved 10 ft sideways', cyl_fits(10.0) is False)
+# a reference plane: the mapped element, and where the original lay
+class RPl(object):
+    def __init__(self, i, y, n=(0, 1, 0)): self.Id = i; self.Normal = P(*n); self.BubbleEnd = P(0, y, 0)
+def rp_fits(y, n=(0, 1, 0)):
+    w, b = builder(D={'ref_planes': [{'id': 1, 'normal': [0, 1, 0], 'bubble': [0, 2, 0]}]})
+    b.rp_map = {1: RPl(900, y, n)}
+    return C.ref_fits(b, {'t': 'rp', 'elem_id': 1}, 900, None)
+check('readback: a reference plane where the original lay', rp_fits(2.0) is True)
+check('readback: the mapped plane at another offset, or turned', rp_fits(2.5) is False and rp_fits(2.0, (1, 0, 0)) is False)
+# a level: the intended one
+class Lv(object):
+    def __init__(self, i, e): self.Id = i; self.Elevation = e
+    def GetPlaneReference(self): return ('level', self.Id)
+def level_of(levels, r):
+    w, b = builder()
+    C.Level = Lv; C.FilteredElementCollector = lambda doc: types.SimpleNamespace(OfClass=lambda cls: levels)
+    return C.resolve(b, r), bool(getattr(b, 'unverified', None))
+check('level: one level', level_of([Lv(1, 0.0)], {'t': 'level'}) == (('level', 1), False))
+check('level: two levels, the one at the exported elevation', level_of([Lv(1, 0.0), Lv(2, 10.0)], {'t': 'level', 'elev': 10.0}) == (('level', 2), False))
+check('level: two levels and no elevation in the package: none, reported', level_of([Lv(1, 0.0), Lv(2, 10.0)], {'t': 'level'}) == (None, True))
+check('level: none at the exported elevation: none, reported', level_of([Lv(1, 0.0)], {'t': 'level', 'elev': 3.0}) == (None, True))
 
 # ---------- void faces: only the requested group ----------
 class VFace(object):
@@ -455,20 +500,79 @@ pa2, pb2 = El(FLine((0, 0, 0), (7, 0, 0))), El(FLine((0, 0, 0), (7, 0, 0)))
 w, sev, cons = run_dim(LEN, {1: Form(PathSketch=[pa2])}, D={'forms': [IDSWEEP(1, 50)]})
 check('severity: label on a path whose identity is recorded: PASS', len(w.alive) == 1 and sev == 'PASS')
 w, sev, cons = run_dim(LEN, {1: Form(PathSketch=[pa2]), 2: Form(PathSketch=[pb2])}, D={'forms': [SWEEP(1), SWEEP(2)]})
-check('severity: label on two sweeps picked at one place: both get it, NOT CHECKED (by position)', len(w.alive) == 2 and sev == 'NOT CHECKED')
+check('severity: label, two sweeps picked at one place, no identity: not resolved, no dimension, FAIL', not w.alive and sev == 'FAIL')
+w, sev, cons = run_dim(LEN, {1: Form(PathSketch=[pa2])}, D={'forms': [SWEEP(1)]})
+check('severity: label, one sweep picked there, no identity: made, NOT CHECKED, owner recorded',
+      len(w.alive) == 1 and sev == 'NOT CHECKED' and cons['inferred'][0]['owner'] == 'sweep 1')
+w, sev, cons = run_dim(LEN, {1: Form(PathSketch=[pa2]), 2: Form(PathSketch=[pb2])}, D={'forms': [IDSWEEP(1, 50), IDSWEEP(2, 50)]})
+check('severity: label, two sweeps sharing the path element: both get it, PASS', len(w.alive) == 2 and sev == 'PASS')
 w, sev, cons = run_dim(LEN, {1: Form(PathSketch=[pa2]), 2: Form(PathSketch=[])}, D={'forms': [SWEEP(1), SWEEP(2)]})
 check('severity: one of two expected paths missing: no dimension at all, FAIL (driver lost)', not w.alive and sev == 'FAIL' and len(cons['driving_lost']) == 1)
 w, sev, cons = run_dim(LEN, {1: Form(PathSketch=[]), 9: Form(PathSketch=[pb2])}, D={'forms': [SWEEP(1)]})
 check('severity: mapped path missing, a stranger at the same place: not used, FAIL', not w.alive and sev == 'FAIL')
 w, sev, cons = run_dim(LEN, {1: Form(PathSketch=[pa2, pb2])}, D={'forms': [IDSWEEP(1, 50)]})
 check('severity: the line twice inside one path: no dimension, FAIL', not w.alive and sev == 'FAIL')
-w, b = builder({1: Form(PathSketch=[pa2]), 2: Form(PathSketch=[pb2])}, D={'forms': [SWEEP(1), SWEEP(2)], 'dimensions': [LEN]}, fail_at=2)
+w, b = builder({1: Form(PathSketch=[pa2]), 2: Form(PathSketch=[pb2])}, D={'forms': [IDSWEEP(1, 50), IDSWEEP(2, 50)], 'dimensions': [LEN]}, fail_at=2)
 b.rp_map = {}; b.fm = object(); b.param = lambda n: object(); b.template_ids = set(); b.form_data = {}; b.inst_map = {}
 cons = C.rebuild(b)
 check('severity: second of two needed dimensions refused: the first is undone, FAIL', not w.alive and not b.created_constraints and severity(cons) == 'FAIL')
 check('severity: EQ over part of an array is NOT CHECKED', severity({'array_eq_unsure': 1, 'driving_lost': [], 'locks_lost': 0, 'sketch_skipped': 0, 'failed': []}) == 'NOT CHECKED')
 check('array: an EQ over every member is the array spacing', C.spans_array({'array_info': [ARR]}, {'refs': [G(10), G(11), G(12)]})
       and not C.spans_array({'array_info': [ARR]}, {'refs': [G(10), G(11)]}))
+
+# ---------- sixth review: the reviewer's five checks ----------
+fm = {1: Form(PathSketch=[pa2, El(Exception("cannot read"))])}
+w, sev, cons = run_dim(LEN, fm, D={"forms": [IDSWEEP(1, 50)]})
+check("unreadable second candidate prevents PASS", sev in ("NOT CHECKED", "FAIL"))
+fm = {1: Form(PathSketch=[pa2]), 2: Form(PathSketch=[pb2])}
+w, sev, cons = run_dim(LEN, fm, D={"forms": [IDSWEEP(1, 50), IDSWEEP(2, 60)]})
+check("no duplicate driver on an unproven owner", len(w.alive) == 1)
+check("... and that the second path was left out is NOT CHECKED, not PASS", sev == 'NOT CHECKED')
+fm = {1: Form(PathSketch=[pa2]), 2: Form(PathSketch=[])}
+w, sev, cons = run_dim(LEN, fm, D={"forms": [IDSWEEP(1, 50), IDSWEEP(2, 60)]})
+check("the proven owner keeps its driver when the other path is empty", len(w.alive) == 1 and not cons['driving_lost'])
+w, b = builder(D={"ref_lines": [{"id": 2, "curve": LINE}]})
+b.rl_map[2] = El(rev)
+got = C.resolve(b, {"t": "refline", "elem_id": 2, "end": 0})
+check("reference-line endpoint follows the source point", got == ("end", 1, (0., 0., 0.)))
+check("no silent coplanar substitution",
+      readback([Rf(1, "x"), Rf(2, "b")], hosts, made=None))
+NS = types.SimpleNamespace
+def trial(removed, lost, fails=0, refused=0, unv=0):
+    return NS(doc=NS(Close=lambda save: None), report={
+        "flex": {"locks_removed": removed, "types_refused": ['t'] * refused},
+        "constraints": {"driving_lost": lost, "unverified": ['u'] * unv},
+        "verify": {"issues": [{'severity': 'FAIL', 'what': 'Type "A": volume changed from 1.0000 to 2.0000 ft3.'}] * fails}})
+auto = {"class": "LinearDimension", "locked": False,
+        "refs": [{"t": "refline", "end": 0}, {"t": "rp"}]}
+def select(first, second):
+    saved = PK.build_family
+    try:
+        PK.build_family = lambda *args, **kw: second
+        return PK._stand_in_fallback(None, {"dimensions": [auto]}, None, {}, first)
+    finally:
+        PK.build_family = saved
+first = trial(1, [])
+check("preserve driver ahead of lock count", select(first, trial(0, ["Width"])) is first)
+first = trial(1, []); second = trial(0, [])
+kept = select(first, second)
+check('selector: fewer locks removed and nothing else worse: the second build', kept is second and kept.report['build_choice']['kept'] == 'with stand-ins'
+      and 'without' in kept.report['build_choice'] and 'with' in kept.report['build_choice'])
+first = trial(1, []); second = trial(0, [], unv=1)
+check('selector: a relationship not established in the second build: the first is kept', select(first, second) is first
+      and first.report['build_choice']['kept'] == 'without stand-ins')
+first = trial(0, [], fails=3); second = trial(0, [])
+check('selector: a measured difference in shape triggers the retry and the clean build wins', select(first, second) is second)
+first = trial(0, [], fails=3); second = trial(0, [], fails=3, refused=1)
+check('selector: the retry refuses a type: the first is kept', select(first, second) is first)
+first = trial(0, []); first.report['verify']['issues'] = [{'severity': 'FAIL', 'what': 'An array whose number of members follows "N" was rebuilt as fixed copies.'},
+                                                          {'severity': 'FAIL', 'what': 'Parameter "P": shared-parameter GUID differs (schedules and tags will not find it).'}]
+check('selector: a driven array or a GUID difference does not trigger a retry', not PK.wants_retry(first.report) and select(first, trial(0, [])) is first)
+# an unreadable extra curve next to a complete circle
+w, sev, cons = run_dim(LOCK, {7: Form(Sketch=[El(half1()), El(half2()), El(Exception('cannot read'))])})
+check('severity: complete circle plus an unreadable curve: locks made, NOT CHECKED', len(w.alive) == 2 and sev == 'NOT CHECKED')
+w, b, rp_, made = radial([El(half1()), El(half2()), El(Exception('cannot read'))])
+check('radius label: complete circle plus an unreadable curve: made, reported as not proven unique', made is True and getattr(b, 'unverified', None))
 
 # ---------- the movement guard sees a circle ----------
 class Circle(object):

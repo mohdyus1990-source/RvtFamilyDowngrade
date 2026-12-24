@@ -381,6 +381,10 @@ class _Exporter(object):
             d['t'] = 'rp'
         elif isinstance(e, Level):
             d['t'] = 'level'
+            try:
+                d['elev'] = e.Elevation
+            except Exception:
+                pass
         elif isinstance(e, CurveElement) and eid(e.Id) in self.ref_line_ids:
             d['t'] = 'refline'
             d['end'] = 0 if stable.endswith('/0') else (1 if stable.endswith('/1') else None)

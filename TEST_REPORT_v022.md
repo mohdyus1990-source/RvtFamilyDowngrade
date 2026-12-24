@@ -154,3 +154,10 @@ Offline: `tests/test_verdict.py` 128 of 128, `tests/test_repair.py` 45 of 45, `t
 
 Not run: the buttons, a save, a reopen, a second run on the same package, Revit 2023, a project connection
 test, a flex of single parameters.
+
+## After the sixth review - 24 Dec 2026 (export Revit 2026.4, rebuild Revit 2024.3, in memory, nothing saved)
+
+Offline: `tests/test_verdict.py` 128 of 128, `tests/test_repair.py` 45 of 45, `tests/test_binding.py` 117 of 117.
+Live results are unchanged from the fifth review: four manufacturer families WARNING with every type and
+connector checked, the private family FAIL on its driven array with the stock flange NOT CHECKED. OS2 MCP was
+built twice; the selector kept the build with stand-ins (FAIL without, WARNING with).

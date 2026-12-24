@@ -270,3 +270,52 @@ this is by position.
 - A sweep that picks its path from a line of a form-less sketch is rebuilt with its own path sketch; the
   original line is not rebuilt. Rebuilding that line and picking the path from it would make the binding
   provable. Not attempted.
+
+---
+
+# Response to the sixth independent review of 24 Dec 2026
+
+The hold is accepted, and so are the three answers. The reviewer's five checks are in `tests/test_binding.py`
+and pass. Offline: 128, 45 and 117, none wrong. All five packages were exported again from Revit 2026.4 (the
+export now records the elevation of a level reference) and rebuilt in Revit 2024.3, in memory.
+
+| Finding | Fix | Regression |
+|---|---|---|
+| 1a An unreadable candidate still gave PASS | `_checked_targets` and `_radial`: when a curve could not be read where a constrained curve was looked for, what was found is still used, and the result is NOT CHECKED ("not proven to be the only one"). A missing label stays FAIL | reviewer's check 1; `severity: complete circle plus an unreadable curve`; `radius label: complete circle plus an unreadable curve` |
+| 1b Identity and position were mixed | With an identity match nothing else is added. A sweep with another path element at the same place gets no copy; that it was left out is NOT CHECKED. Without identity, an inferred owner is used only when it is the only one: two sweeps picked at one place are left unresolved (a label is then FAIL). Each inferred binding is recorded with constraint, original reference, owner and reason, and listed in the result. Copies are made only for sweeps that share the path element | reviewer's check 2 and its severity; `the proven owner keeps its driver when the other path is empty`; `two sweeps that share the path element: both are owners, proven`; `one sweep picked there and no identity: ... owner is recorded` |
+| 2 Wrong end of a reference line | `resolve`: the end of a reference line is found by position against the exported curve of that line (`end_index`), as for sketch curves. Without that curve in the package it is taken by number and reported | reviewer's check 3 |
+| 2 Missing creation record | `attached`: with no record of what a constraint was made on, it is NOT CHECKED | reviewer's check 4; `readback: no record of what it was made on` |
+| 2 Face position | `ref_fits`: a curved face must have its axis one radius from the exported point, and the point must project onto the bounded face; a planar face must contain the projected point, not only share the plane | `readback: a curved face whose axis moved 10 ft sideways`; `readback: a patch in the same plane ... away from the original place` |
+| 2 Level and plane | `_level`: the level at the exported elevation; several levels and no elevation, or none at that elevation, give no reference and NOT CHECKED. `ref_fits` for a plane: the mapped element, and its normal and offset as exported | four `level:` cases; two `readback: a reference plane` cases |
+| 2 Recheck after repair | `attached` runs again after `flex_repair` (`build_family`) | live: no new note on any family |
+| 3 The selector kept the worse build | `_stand_in_fallback` measures both builds against the same source before closing either. `build_summary` ranks: relationships lost or not established, then refused types, then measured differences, then locks. The second build is kept only if strictly better. Both summaries and the reason are kept in `build_choice` and shown | reviewer's check 5; five `selector:` cases |
+| 3 A comparison FAIL may trigger the retry | `wants_retry`: a refused type, a removed lock, or a measured difference in volume, size, position or type switching. Not a driven array or a GUID difference | `selector: a measured difference in shape triggers the retry`; `selector: a driven array or a GUID difference does not trigger a retry` |
+
+## Live, Revit 2026.4 to 2024.3, in memory
+
+| Family | Result | Types | Connectors | Note |
+|---|---|---|---|---|
+| OS2 Controller | WARNING | 3 of 3 | 3 of 3 | one build, without stand-ins |
+| OS2 30,60,90A PSU | WARNING | 4 of 4 | 8 of 8 | one build, without stand-ins |
+| OS2 MCP | WARNING | 3 of 3 | 3 of 3 | two builds compared, see below |
+| Standard AT12 | WARNING | 1 of 1 | none | |
+| private family, 5 parts | FAIL | 1 of 1 each | 2 of 2 on two parts | driven array FAIL; stock flange NOT CHECKED with four inferred bindings listed |
+
+OS2 MCP, as recorded by the selector:
+
+| Build | Relationships lost or not established | Types refused | Measured differences | Locks removed or not rebuilt | Verdict |
+|---|---|---|---|---|---|
+| without stand-ins | 1 | 0 | 3 | 2 | FAIL |
+| with 17 guarded stand-ins | 0 | 0 | 0 | 1 | WARNING |
+
+Kept: with stand-ins, reason "relationships lost or not established: 1 without, 0 with". The three constraints
+made before the join read back complete in the kept build, after the join and again after the repair.
+
+## Not done
+
+- **After reopen.** The read-back runs after the join and after the repair, in memory. It is not repeated on
+  the saved file after opening it; the saved file gets the comparison of saved types only.
+- **The measured differences are recognised by their wording** (`GEOMETRY_FAIL`), not by a code on each issue.
+- **No shareable fixture**, no save through the buttons with this commit, no second run, no reopen, no flex
+  of single drivers, no project connection test, no Revit 2023. The agent session cannot save a family.
+- A sweep that picks its path from a line of a form-less sketch still cannot be proven; it is NOT CHECKED.

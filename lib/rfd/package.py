@@ -84,6 +84,11 @@ def build_family(app, D, pkg_dir, docs, target_doc=None, tweaks=None):
             b.report['limits' if m.startswith('removed') else 'warnings'].append(m)
         b.report['flex'] = b.flex
         constraints.audit(b, b.report['constraints'])     # nothing may have gone missing during the repair
+        if getattr(b, 'pre_built', None):
+            n0 = len(getattr(b, 'unverified', None) or [])
+            constraints.attached(b, b.report['constraints'])     # and what was made before the join still holds the same
+            if len(getattr(b, 'unverified', None) or []) > n0:
+                b.report['constraints']['unverified'] = [t for k, t in b.unverified]
         b.report['driving_params'] = verify.driving_params(D)
         b.report['expected'] = {'types': len(D.get('types') or []) or 1, 'connectors': len(D['connectors']),
                                 'nested': len(D['nested_instances'])}
@@ -117,36 +122,87 @@ def _needs_work_plane(manifest, pkg_dir):
     return out
 
 
-def _stand_in_fallback(app, D, pkg_dir, docs, b):
-    """The family is rebuilt without stand-ins for the original's automatic sketch dimensions. Only if Revit
-    then refuses a type, or the repair had to remove a lock to make the types switch, and the package has
-    such dimensions, it is rebuilt once more from scratch with them (each made behind the movement guard).
-    The second build is kept only if every type then switches and fewer locks had to be removed."""
-    fx = b.report.get('flex') or {}
-    refused = fx.get('types_refused') or []
-    removed = fx.get('locks_removed') or 0
-    if not (refused or removed) or not any(constraints._is_auto(d) for d in D.get('dimensions', [])):
+# the wording of the measured differences in verify.compare that are about shape, size, position or type switching
+GEOMETRY_FAIL = ('volume changed', 'overall size', 'geometry moved', 'geometry is missing', 'cannot switch to it', 'moved to', 'moved from')
+
+
+def build_summary(report):
+    """What decides which of two builds of one family is kept, most important first:
+    1. relationships lost or not established (drivers, EQ, ownership, coverage, registration);
+    2. types Revit refuses;
+    3. measured differences in the saved types (when the build was measured);
+    4. plain locks removed or not rebuilt."""
+    c = report.get('constraints') or {}
+    fx = report.get('flex') or {}
+    v = report.get('verify') or {}
+    fails = [i for i in v.get('issues', []) if i.get('severity') == 'FAIL']
+    return {'relations': (len(c.get('driving_lost') or []) + len(c.get('eq_lost') or []) + len(fx.get('driving_removed') or [])
+                          + len(fx.get('eq_removed') or []) + len(c.get('unverified') or []) + int(c.get('unregistered') or 0)),
+            'refused': len(fx.get('types_refused') or []),
+            'measured_fail': len(fails),
+            'locks': int(fx.get('locks_removed') or 0) + int(c.get('locks_lost') or 0),
+            'result': v.get('result')}
+
+
+def _rank(sm):
+    return (sm['relations'], sm['refused'], sm['measured_fail'], sm['locks'])
+
+
+def wants_retry(report):
+    """Is there a problem that the original's automatic sketch dimensions could plausibly be behind? A refused
+    type, a lock the repair had to remove, or a measured difference in shape, size or position. Not a driven
+    array, a missing GUID or another feature that stand-ins cannot change."""
+    fx = report.get('flex') or {}
+    if fx.get('types_refused') or fx.get('locks_removed'):
+        return True
+    for i in (report.get('verify') or {}).get('issues', []):
+        if i.get('severity') == 'FAIL' and any(k in (i.get('what') or '') for k in GEOMETRY_FAIL):
+            return True
+    return False
+
+
+def _stand_in_fallback(app, D, pkg_dir, docs, b, check=None):
+    """The family is rebuilt without stand-ins for the original's automatic sketch dimensions. If that build has
+    a problem they could be behind (wants_retry) and the package has such dimensions, it is built once more
+    from scratch with them, each made behind the movement guard. Both builds are measured against the same
+    source (`check`) and compared before either is closed (build_summary). The second is kept only if it is
+    strictly better; both summaries and the reason are kept in the report."""
+    if check is not None:
+        check(b)
+    if not wants_retry(b.report) or not any(constraints._is_auto(d) for d in D.get('dimensions', [])):
         return b
 
     def on(bb):
         bb.stand_ins = True
     try:
         b2 = build_family(app, D, pkg_dir, docs, tweaks=on)
-    except Exception:
+    except Exception as ex:
+        b.report['build_choice'] = {'kept': 'without stand-ins', 'reason': 'the build with stand-ins stopped: %s' % str(ex).split('\n')[0],
+                                    'without': build_summary(b.report)}
         return b
-    fx2 = b2.report.get('flex') or {}
-    if fx2.get('types_refused') or (not refused and (fx2.get('locks_removed') or 0) >= removed):
-        try:
-            b2.doc.Close(False)
-        except Exception:
-            pass
-        return b
+    if check is not None:
+        check(b2)
+    s1 = build_summary(b.report); s2 = build_summary(b2.report)
+    names = ('relationships lost or not established', 'types refused', 'measured differences', 'locks removed or not rebuilt')
+    r1 = _rank(s1); r2 = _rank(s2)
+    why = 'no difference in what is compared'
+    for k in range(4):
+        if r1[k] != r2[k]:
+            why = '%s: %d without, %d with' % (names[k], r1[k], r2[k])
+            break
+    keep2 = r2 < r1
+    choice = {'kept': 'with stand-ins' if keep2 else 'without stand-ins', 'reason': why, 'without': s1, 'with': s2}
+    drop, keep = (b, b2) if keep2 else (b2, b)
     try:
-        b.doc.Close(False)
+        drop.doc.Close(False)
     except Exception:
         pass
-    b2.report.setdefault('constraints', {})['stand_ins'] = {'refused': len(refused), 'removed': removed}
-    return b2
+    keep.report['build_choice'] = choice
+    if keep2:
+        fx = b.report.get('flex') or {}
+        keep.report.setdefault('constraints', {})['stand_ins'] = {'refused': len(fx.get('types_refused') or []),
+                                                                   'removed': fx.get('locks_removed') or 0, 'reason': why}
+    return keep
 
 
 def array_states(D, count):
@@ -217,7 +273,10 @@ def rebuild_package(app, pkg_dir, out_dir=None, save=True, progress=None):
                 D['family_flags']['FAMILY_WORK_PLANE_BASED'] = 1
                 D['family_flags']['FAMILY_ALWAYS_VERTICAL'] = 0
             b = build_family(app, D, pkg_dir, docs, tweaks=tweaks)
-            b = _stand_in_fallback(app, D, pkg_dir, docs, b)
+
+            def measure(bb, name=name, D=D):
+                _check(bb.report, D.get('fingerprint'), bb.doc, getattr(bb, 'type_rename', {}))
+            b = _stand_in_fallback(app, D, pkg_dir, docs, b, measure)
             if name in wp:
                 b.report['limits'].append('made work-plane based so it can sit tilted in its parent')
             if fams[name].get('arrays'):

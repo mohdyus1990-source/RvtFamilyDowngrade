@@ -148,9 +148,29 @@ def _cyl_face(b, r, joined_only=False):
     return hits[0] if hits else None
 
 
-def _level(doc):
-    for lv in FilteredElementCollector(doc).OfClass(Level):
-        return lv
+def _level(doc, r=None, b=None):
+    """The level an exported reference was on. With one level in the rebuilt family that is it (checked against
+    the exported elevation when there is one). With several, the one at the exported elevation; if that cannot
+    tell, none."""
+    lvs = list(FilteredElementCollector(doc).OfClass(Level))
+    if not lvs:
+        return None
+    elev = (r or {}).get('elev')
+    if elev is not None:
+        try:
+            same = [lv for lv in lvs if abs(lv.Elevation - elev) < 1e-6]
+        except Exception:
+            same = []
+        if len(same) == 1:
+            return same[0]
+        if b is not None:
+            _note(b, 'level', 'a constraint was on a level at elevation %.4f ft; the rebuilt family has %d level(s) there'
+                  % (elev, len(same)))
+        return None
+    if len(lvs) == 1:
+        return lvs[0]
+    if b is not None:
+        _note(b, 'level', 'a constraint was on a level; the rebuilt family has %d levels and the package does not say which' % len(lvs))
     return None
 
 
@@ -161,14 +181,28 @@ def resolve(b, r, joined_only=False):
         rp = b.rp_map.get(r['elem_id'])
         return rp.GetReference() if rp else None
     if t == 'level':
-        lv = _level(doc)
+        lv = _level(doc, r, b)
         return lv.GetPlaneReference() if lv else None
     if t == 'refline':
         mc = b.rl_map.get(r['elem_id'])
         if mc is None:
             return None
         if r.get('end') is not None:
-            return mc.GeometryCurve.GetEndPointReference(r['end'])
+            # the end is found by position: a rebuilt reference line can run the other way
+            g = mc.GeometryCurve
+            src = None
+            for rl in b.D.get('ref_lines') or []:
+                if rl.get('id') == r['elem_id']:
+                    src = rl.get('curve')
+            if not src or 'p0' not in src:
+                _note(b, 'end', 'the package does not hold the ends of a reference line, so the end a constraint is on '
+                                'was taken by its number, not its place')
+                return g.GetEndPointReference(r['end'])
+            k = end_index(src, g, r['end'])
+            if k is None:
+                _note(b, 'end', 'which end of a rebuilt reference line a constraint belongs to could not be told')
+                return None
+            return g.GetEndPointReference(k)
         return mc.GeometryCurve.Reference
     if t == 'sketch':
         mc = _sketch_curve(b, r)
@@ -268,7 +302,7 @@ def _new_id(b, r):
     if t == 'rp' and r['elem_id'] in b.rp_map:
         return eid(b.rp_map[r['elem_id']].Id)
     if t == 'level':
-        lv = _level(b.doc)
+        lv = _level(b.doc, r)
         return eid(lv.Id) if lv else None
     return None
 
@@ -607,33 +641,32 @@ def _sketch_targets(b, r, unread=None):
                 out.append(fl)
             else:
                 failed = True
-        # A sweep whose path was picked at this place, but whose path element is another one: in the
-        # original its path followed this line. The rebuilt path is its own sketch, so it gets the
-        # constraint too - by descent, which is not proven.
-        proven = True
+        # Identity found: nothing else is added. A sweep with another path element that lies at the same
+        # place is a different element. Whether its path followed this line in the original is not
+        # recorded, so it does not get the constraint; that it was left out is reported.
         for fd in forms:
             if fd not in by_id and any(_js_same(pc, c) for pc in _picked(fd)):
-                proven = False
-                one = _owner_curve(b, fd, c, unread)
-                if one is None:
-                    failed = True
-                else:
-                    out.append(one)
-        return out, proven, failed
+                _note(b, 'descent', 'a sweep path (form %s) lies on a constrained line (%s) but is a different element; '
+                      'whether it followed that line in the original is not recorded, so the constraint was not copied to it'
+                      % (fd.get('id'), sid))
+        return out, True, failed
+    # No identity. An inferred owner is used only when it is the only plausible one.
     by_geo = [fd for fd in forms if any(_js_same(pc, c) for pc in _picked(fd))]
     if by_geo:
-        for fd in by_geo:
-            one = _owner_curve(b, fd, c, unread)
-            if one is None:
-                failed = True
-            else:
-                out.append(one)
-        return out, False, failed
+        if len(by_geo) > 1:
+            return [], False, True      # several independent sweeps were picked there: not resolved
+        one = _owner_curve(b, by_geo[0], c, unread)
+        if one is None:
+            return [], False, True
+        b._inferred = {'owner': 'sweep %s' % by_geo[0].get('id'), 'why': 'its path was picked at the place of the constrained line'}
+        return [one], False, False
     for f in (b.form_map or {}).values():
         out.extend(_pool(b, f, 'PathSketch', c, unread))
     for e in (getattr(b, 'free_map', None) or {}).values():
         if _free_match(e, c, unread):
             out.append(e)
+    if len(out) == 1:
+        b._inferred = {'owner': 'the only rebuilt curve at that place', 'why': 'position'}
     return out, False, len(out) > 1
 
 
@@ -658,11 +691,17 @@ def _checked_targets(b, r):
     All of them get the constraint (a circle is two half arcs; a line can be the path of several sweeps).
     What is not established is noted, and so is a binding that rests on position only."""
     unread = []
+    b._inferred = None
     found, proven, failed = _sketch_targets(b, r, unread)
     if failed:
-        _note(b, 'owner', 'a sweep path or line that a constraint belongs on was not found, or was found more than '
-                          'once, so the constraint was not put on another curve at the same place')
+        _note(b, 'owner', 'a sweep path or line that a constraint belongs on was not found, or several could be it, '
+                          'so the constraint was not put on another curve at the same place')
         return []
+    if unread and found:
+        # a curve that could not be read could be a second match, or part of the circle: what was found is
+        # used, but it is not proven to be the only one
+        _note(b, 'unread', '%d curve(s) could not be read where a constrained curve (%s) was looked for, so the curve '
+              'that was found is not proven to be the only one' % (len(unread), r.get('elem_id')))
     if _is_circle(r):
         # a full circle: the rebuilt curves must be all of it, once - also when only one was found
         if not found or not proven or not _whole_circle(b, r, found):
@@ -683,6 +722,13 @@ def _checked_targets(b, r):
             return []
         return found
     if not proven:
+        inf = getattr(b, '_inferred', None) or {}
+        rec = {'constraint': getattr(b, '_cur_dim', None), 'reference': r.get('elem_id'), 'owner': inf.get('owner'), 'why': inf.get('why')}
+        lst = getattr(b, 'inferred', None)
+        if lst is None:
+            lst = b.inferred = []
+        if rec not in lst:
+            lst.append(rec)
         _note(b, 'position', 'a constraint of the original was on a line that is not rebuilt (a line outside the '
                              'forms). It was put on the rebuilt curve at the same place; that this is the same '
                              'relationship is not confirmed')
@@ -852,6 +898,9 @@ def _radial(b, dim, label, rep):
             _note(b, 'circle', '%s: %d curve(s) of the profile could not be read, so it is not known whether the '
                                'whole circle was rebuilt' % (what, len(unread)))
         return False
+    if unread:
+        _note(b, 'unread', '%s: %d other curve(s) of the profile could not be read, so the circle that was found is not '
+                           'proven to be the only curve there' % (what, len(unread)))
     tg = DB.TransactionGroup(b.doc, 'RFD radius')
     tg.Start()
     made = []
@@ -1261,9 +1310,23 @@ def ref_fits(b, r, host_id, g):
     """Is the read-back reference (element id, geometry) the rebuilt counterpart of exported reference r?
     Same kind, same element or join group, and for a face the same place."""
     t = r.get('t')
-    if t in ('rp', 'level'):
+    if t == 'level':
         return host_id is not None and host_id == _new_id(b, r)
+    if t == 'rp':
+        rp = (getattr(b, 'rp_map', None) or {}).get(r.get('elem_id'))
+        if rp is None or host_id != eid(rp.Id):
+            return False
+        for pd in b.D.get('ref_planes') or []:
+            if pd.get('id') == r.get('elem_id') and pd.get('normal') and pd.get('bubble'):
+                # the mapped plane must also lie where the original lay
+                n = X(pd['normal'])
+                if abs(abs(rp.Normal.DotProduct(n)) - 1) > 1e-6:
+                    return False
+                if abs((X(pd['bubble']) - rp.BubbleEnd).DotProduct(rp.Normal)) > 1e-5:
+                    return False
+        return True
     if t == 'refline':
+        # the element only; which end is proven by the reference being the one the constraint was made with
         el = (getattr(b, 'rl_map', None) or {}).get(r.get('elem_id'))
         return el is not None and host_id == eid(el.Id)
     if t == 'face':
@@ -1272,14 +1335,29 @@ def ref_fits(b, r, host_id, g):
         if r.get('cyl'):
             cy = r['cyl']
             try:
-                return (isinstance(g, CylindricalFace) and abs(g.get_Radius(0).GetLength() - cy['radius']) < 1e-4
-                        and abs(abs(g.Axis.DotProduct(X(cy['axis']).Normalize())) - 1) < 1e-4)
+                if not (isinstance(g, CylindricalFace) and abs(g.get_Radius(0).GetLength() - cy['radius']) < 1e-4
+                        and abs(abs(g.Axis.DotProduct(X(cy['axis']).Normalize())) - 1) < 1e-4):
+                    return False
+                # the axis must also be where it was: the exported point lies one radius from it
+                ax = g.Axis.Normalize()
+                d = X(r['origin']) - g.Origin
+                off = (d - ax.Multiply(d.DotProduct(ax))).GetLength()
+                if abs(off - cy['radius']) > 1e-4:
+                    return False
+                ir = g.Project(X(r['origin']))
+                return ir is not None and ir.Distance < 1e-3
             except Exception:
                 return False
         if not isinstance(g, PlanarFace):
             return False
         o = X(r['origin']); n = X(r['normal'])
-        return abs(abs(g.FaceNormal.DotProduct(n)) - 1) < 1e-3 and abs((o - g.Origin).DotProduct(g.FaceNormal)) < 1e-4
+        if not (abs(abs(g.FaceNormal.DotProduct(n)) - 1) < 1e-3 and abs((o - g.Origin).DotProduct(g.FaceNormal)) < 1e-4):
+            return False
+        try:
+            ir = g.Project(o)           # on the bounded face, not only in its plane
+            return ir is not None and ir.Distance < 1e-3
+        except Exception:
+            return False
     if t == 'inst':
         el = (getattr(b, 'inst_map', None) or {}).get(r.get('elem_id'))
         try:
@@ -1325,14 +1403,18 @@ def attached(b, rep):
             _note(b, 'attach', '%s: the original had %d reference(s); after the join it has %d' % (what, len(want), len(now)))
             continue
         made = (getattr(b, 'created_reps', None) or {}).get(cid)
-        if made is not None:
-            try:
-                cur = sorted(rf.ConvertToStableRepresentation(b.doc) for rf in now)
-            except Exception:
-                cur = None
-            if cur != made:
-                _note(b, 'attach', '%s: its references are not the ones it was made with before the join' % what)
-                continue
+        if made is None:
+            # no record of what it was made on: the element ids below cannot tell an end from the other end,
+            # or one face of a solid from another at the same place
+            _note(b, 'attach', '%s: what it was made on was not recorded, so that it still holds the same references is not confirmed' % what)
+            continue
+        try:
+            cur = sorted(rf.ConvertToStableRepresentation(b.doc) for rf in now)
+        except Exception:
+            cur = None
+        if cur != made:
+            _note(b, 'attach', '%s: its references are not the ones it was made with before the join' % what)
+            continue
         left = list(want)
         bad = None
         for rf in now:
@@ -1670,6 +1752,8 @@ def rebuild(b, only=None):
         rep['auto_moved_max_ft'] = getattr(b, 'auto_moved_max', 0.0)
     if getattr(b, 'unverified', None):
         rep['unverified'] = [t for k, t in b.unverified]
+    if getattr(b, 'inferred', None):
+        rep['inferred'] = list(b.inferred)
     if rep.get('auto_retries') and len(autos_made) < auto_peak:
         rep.setdefault('auto_failed', []).append('%d of %d restored after a retry' % (len(autos_made), auto_peak))
     return rep

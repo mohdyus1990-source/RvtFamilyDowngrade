@@ -6,36 +6,30 @@ Date: 24 Dec 2026. Branch `v0.2.2`; the head is the commit that carries this fil
 This replaces the first review request. The history of the four earlier reviews and what was done about each
 is in `CODEX_RESPONSE_v022.md`.
 
-## Sixth review: what changed since `69263cf`
+## Seventh review: what changed since `a9f96d6`
 
-The fifth review (HOLD) showed that a constraint could still be counted as rebuilt while it held only part of
-what the original held. All four blockers and the three decisions are implemented; the table, the tests and
-the live comparison are in the last section of `CODEX_RESPONSE_v022.md`. In short:
+The sixth review (HOLD) answered my three questions and found: PASS with an unreadable candidate, identity
+mixed with position, a reference-line end taken by number, read-back that accepted a moved axis, a coplanar
+patch or a missing creation record, and a selector that kept the worse of two builds. All are fixed as the
+review states; the table, tests and live figures are in the last section of `CODEX_RESPONSE_v022.md`.
 
-- Every reference to a full circle needs the whole circle, also with one candidate (`_checked_targets`). A
-  constraint and its copies on the other curves are one group, all or nothing (`_direct_sketch`).
-- A picked path has an identity in the package (`path_src`). Owners are found by identity, else by descent,
-  else by position, never mixed; an expected owner that fails is not replaced. Anything not by identity is
-  NOT CHECKED (`_sketch_targets`).
-- After the join, references are matched one to one against the original's and against the ones the
-  constraint was made with (`attached`, `ref_fits`). Void and curved faces are searched in their own join
-  group only.
-- The movement guard records circles. Stand-ins are off by default and are used only as a fallback
-  (`_stand_in_fallback`); both modes were compared from fresh builds.
-- An EQ is counted with an array only when it runs over every member.
+- An unread curve where a constrained curve was looked for makes the result NOT CHECKED (`_checked_targets`).
+- With an identity match nothing is added by position. Without one, an inferred owner is used only when it is
+  the only one, and is recorded and listed (`_sketch_targets`, `inferred`).
+- Reference-line ends by position (`resolve`); the level by elevation (`_level`); planes by normal and offset,
+  faces by axis location and projection onto the bounded face, and no pass without a creation record
+  (`ref_fits`, `attached`). The read-back runs again after the repair.
+- Both builds are measured and compared before one is closed; relationships first (`build_summary`,
+  `_stand_in_fallback`, `wants_retry`).
 
-Totals: `tests/test_verdict.py` 128, `tests/test_repair.py` 45, `tests/test_binding.py` 89, none wrong.
-
-A correction: my fourth response said one lock on OS2 MCP holds a face removed by the join. It does not; the
-unreadable reference was the level. All three constraints made before the join read back complete.
+Totals: `tests/test_verdict.py` 128, `tests/test_repair.py` 45, `tests/test_binding.py` 117, none wrong.
 
 Questions for this review:
 
-1. Binding by descent or by position is NOT CHECKED but the constraint is still made (so the sweep follows).
-   The alternative is not to make it, which loses behaviour. Is making it and saying so the right choice?
-2. `attached` accepts a reference to a level, plane or reference line by element id alone. Enough?
-3. The fallback to stand-ins is decided by refused types and removed locks. Should a FAIL in the comparison
-   also trigger it?
+1. `wants_retry` recognises a measured difference by the wording of the issue. Is a code on each issue needed
+   before release?
+2. A sweep with another path element on a constrained line gets no copy and the result is NOT CHECKED. Should
+   that be WARNING when the saved types all match?
 
 ## What to decide
 

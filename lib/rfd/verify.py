@@ -662,13 +662,15 @@ def verdict(report, ref, new, rename=None, note=None):
         nc.append('Constraint to the host face of the template could not be rebuilt or confirmed: %s' % m)
     for m in c.get('unverified', []):
         nc.append('Not confirmed while rebuilding constraints: %s.' % m)
+    for m in c.get('inferred', []):
+        nc.append('Bound by inference, not identity: constraint %s, original reference %s -> %s (%s).'
+                  % (m.get('constraint'), m.get('reference'), m.get('owner'), m.get('why')))
     if c.get('array_eq_unsure'):
         nc.append('%d equal (EQ) dimension(s) between some members of an array were not rebuilt; whether they did more than '
                   'the array itself is not known.' % c['array_eq_unsure'])
     if c.get('stand_ins'):
-        _issue(issues, 'WARNING', 'Without stand-ins for the original\'s automatic sketch dimensions Revit refused %d type(s) and %d lock(s) '
-               'had to be removed, so the family was rebuilt with %d stand-in dimension(s).'
-               % (c['stand_ins'].get('refused', 0), c['stand_ins'].get('removed', 0), c.get('auto_ok', 0)),
+        _issue(issues, 'WARNING', 'The family was built twice. The build with %d stand-in(s) for the original\'s automatic sketch '
+               'dimensions was kept (%s).' % (c.get('auto_ok', 0), c['stand_ins'].get('reason') or 'it was better'),
                'Flex the family (change each driving parameter) and check that the shape follows.')
     if c.get('auto_moved'):
         _issue(issues, 'WARNING', '%d automatic sketch dimension(s) of the original were left out because adding them '
