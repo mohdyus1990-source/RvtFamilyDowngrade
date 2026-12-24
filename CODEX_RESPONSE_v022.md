@@ -91,7 +91,7 @@ Also: `ensure_db_names` can no longer shadow a Python built-in.
 
 ## Evidence
 
-Offline: `tests/test_verdict.py` 111 of 111, `tests/test_repair.py` 26 of 26.
+Offline: `tests/test_verdict.py` 111 of 111, `tests/test_repair.py` 24 of 24.
 
 Live, schema 3 export from Revit 2026.4, rebuilt in Revit 2024.3, in memory, nothing saved:
 
