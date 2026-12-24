@@ -250,7 +250,7 @@ dimension is made.
 
 | Family | Result | Types | Connectors | Why not better |
 |---|---|---|---|---|
-| OS2 Controller | WARNING | 3 of 3 | 3 of 3 | 1 lock not rebuilt |
+| OS2 Controller | WARNING | 3 of 3 | 3 of 3 | 1 lock not rebuilt; nested logo: repair removed 1 lock |
 | OS2 30,60,90A PSU | WARNING | 4 of 4 | 8 of 8 | 1 lock not rebuilt; nested logo: repair removed 1 lock |
 | OS2 MCP | WARNING | 3 of 3 | 3 of 3 | 1 lock not rebuilt; rebuilt with stand-ins |
 | Standard AT12 | WARNING | 1 of 1 | none | 2 locks not rebuilt |
