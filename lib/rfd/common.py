@@ -100,8 +100,9 @@ def ensure_db_names(g, path):
             src = fh.read()
     except Exception:
         return
+    import builtins
     for nm in set(re.findall(r'\b([A-Z][A-Za-z0-9]+)\b', src)):
-        if nm not in g:
+        if nm not in g and not hasattr(builtins, nm):     # never shadow a Python built-in such as Exception
             v = getattr(_DB, nm, None)
             if v is not None:
                 g[nm] = v

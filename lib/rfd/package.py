@@ -77,12 +77,13 @@ def build_family(app, D, pkg_dir, docs, target_doc=None, tweaks=None):
         if err:
             raise Exception('%s: join / connector step failed - %s' % (D.get('family_name'), err))
         b.report['constraints'] = constraints.rebuild(b)
-        if getattr(b, 'lost_on_join', 0) > 0:
-            b.report['constraints']['lost_on_join'] = b.lost_on_join
+        if getattr(b, 'unregistered', 0):
+            b.report['constraints'].setdefault('unregistered', b.unregistered)
         b.set_formulas()
         for m in constraints.flex_repair(b):
             b.report['limits' if m.startswith('removed') else 'warnings'].append(m)
         b.report['flex'] = b.flex
+        constraints.audit(b, b.report['constraints'])     # nothing may have gone missing during the repair
         b.report['driving_params'] = verify.driving_params(D)
         b.report['expected'] = {'types': len(D.get('types') or []) or 1, 'connectors': len(D['connectors']),
                                 'nested': len(D['nested_instances'])}

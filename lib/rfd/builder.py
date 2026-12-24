@@ -334,6 +334,12 @@ class Builder(object):
         i = 0
         wordch = lambda ch: ch.isalnum() or ch == '_'
         while i < len(f):
+            if f[i] == '"':
+                # quoted text (a value, a lookup column) is never a parameter reference
+                j = f.find('"', i + 1)
+                j = len(f) - 1 if j < 0 else j
+                out.append(f[i:j + 1]); i = j + 1
+                continue
             hit = None
             if i == 0 or not wordch(f[i - 1]):
                 for n in names:
@@ -640,6 +646,9 @@ class Builder(object):
         if ep is None or not self.fm.CanElementParameterBeAssociated(ep):
             return False
         src = a['family_param']
+        here = fp.Definition.Name
+        if not all(ch.isalnum() or ch in ' _' for ch in here):
+            here = '[%s]' % here
         want = (form % src).replace(' ', '').lower()
         alt = ('2*%s' % src).replace(' ', '').lower() if '* 2' in form else want
         target = None
@@ -656,7 +665,7 @@ class Builder(object):
                 name = src + ' RFD' + suffix
             try:
                 target = self.fm.AddParameter(name, fp.Definition.GetGroupTypeId(), fp.Definition.GetDataType(), fp.IsInstance)
-                self.fm.SetFormula(target, form % src)
+                self.fm.SetFormula(target, form % here)
             except Exception:
                 return False
         try:
@@ -664,7 +673,7 @@ class Builder(object):
         except Exception:
             return False
         self.report['limits'].append('connector %s linked through %s = %s (this Revit shows %s)' % (
-            a['elem_param'], target.Definition.Name, form % src, ep.Definition.Name))
+            a['elem_param'], target.Definition.Name, form % here, ep.Definition.Name))
         return True
 
     def apply_common(self, el, fd):
@@ -865,7 +874,8 @@ class Builder(object):
                 ids = []
                 for k in range(arr.Size):
                     ids.append(eid(arr.get_Item(k).Id))
-                self.report.setdefault('combo_expected', []).append({'ids': sorted(ids), 'base': len(cb['members'])})
+                self.report.setdefault('combo_expected', []).append({'ids': sorted(ids), 'base': len(cb['members']),
+                                                                    'src': sorted(cb['members'])})
             except Exception as ex:
                 if st.HasStarted() and not st.HasEnded():
                     st.RollBack()

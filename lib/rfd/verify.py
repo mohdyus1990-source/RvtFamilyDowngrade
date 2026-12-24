@@ -6,6 +6,9 @@ from .common import ensure_db_names as _edn
 _edn(globals(), __file__)
 
 MAX_TYPES = 25
+# 3: read errors are recorded (unread_params, geom_unread), join/cut members (combo_sets), connector roll (xdir).
+# A package measured with an older schema cannot show that nothing was unreadable, so it is never a clean verdict.
+SCHEMA = 3
 VOL_REL, VOL_ABS = 0.002, 1e-5    # 0.2 %, or 0.00001 ft3 for very small families (the floor must not hide a missing cut)
 BOX_REL, BOX_ABS = 0.005, 0.005    # 0.5 % or 0.005 ft (about 1.5 mm)
 PAR_REL, PAR_ABS = 0.001, 1e-6
@@ -71,7 +74,7 @@ def measure(doc):
                             if q.Y > bmax[1]: bmax[1] = q.Y
                             if q.Z > bmax[2]: bmax[2] = q.Z
             except Exception:
-                pass
+                geom_unread += 1        # the box is incomplete: an edge could not be read
     conns = []
     for ce in FilteredElementCollector(doc).OfClass(ConnectorElement):
         c = {'domain': str(ce.Domain)}
@@ -231,7 +234,7 @@ def fingerprint(doc, strict=False):
     except Exception:
         combos = None
         combo_sets = None
-    return {'types': res, 'types_total': len(types), 'param_facts': facts, 'combos': combos, 'combo_sets': combo_sets, 'schema': 2}
+    return {'types': res, 'types_total': len(types), 'param_facts': facts, 'combos': combos, 'combo_sets': combo_sets, 'schema': SCHEMA}
 
 
 def _close(a, b, rel, ab):
@@ -318,7 +321,13 @@ def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None, 
             want = sorted(sorted(g['ids']) for g in combo_expected)
             base = sorted(g['base'] for g in combo_expected)
             got = new.get('combo_sets')
-            if base != ref['combos']:
+            src = sorted(sorted(g['src']) for g in combo_expected) if all('src' in g for g in combo_expected) else None
+            if ref.get('combo_sets') is not None and src is not None and src != ref['combo_sets']:
+                _issue(issues, 'FAIL', 'Join / cut geometry: the groups listed in the package are not the groups measured in the '
+                       'original, so the rebuilt joins and cuts cannot be right.', A_EXPORT)
+            elif ref.get('combo_sets') is None or src is None:
+                not_checked.append('Joined and cut geometry: the members of each group in the original were not recorded. ' + A_EXPORT)
+            elif base != ref['combos']:
                 not_checked.append('Joined and cut geometry: the package lists groups of %s members, the measured original '
                                    'has %s. ' % (base, ref['combos']) + A_EXPORT)
             elif got is None:
@@ -343,6 +352,11 @@ def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None, 
     checked = 0
     conn_checked = 0
     old_schema = ref.get('schema', 1) < 2
+    if 2 <= ref.get('schema', 1) < SCHEMA:
+        not_checked.append('The package was measured by an earlier build that did not record values it could not read, '
+                           'so a clean result cannot be confirmed. ' + A_EXPORT)
+    if new.get('schema', SCHEMA) < SCHEMA:
+        not_checked.append('The rebuilt family was measured without a record of unreadable values.')
     if old_schema:
         not_checked.append('Connector direction, shape, system and flow, nested family positions, text values and '
                            'parameter GUID/formula/reporting: the package was exported by an older version. ' + A_EXPORT)
@@ -390,6 +404,8 @@ def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None, 
                                % (shown, (r.get('geom_unread') or 0) + (n.get('geom_unread') or 0), r.get('geom_unread') or 0, n.get('geom_unread') or 0))
         for q in r.get('unread_params') or []:
             not_checked.append('Type "%s": value of "%s" could not be read from the original.' % (shown, q))
+        for q in n.get('unread_params') or []:
+            not_checked.append('Type "%s": value of "%s" could not be read after the rebuild.' % (shown, q))
         # ---- connectors
         rc, nc = r.get('connectors') or [], n.get('connectors') or []
         if len(rc) != len(nc):
@@ -470,8 +486,7 @@ def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None, 
         for p0, v in r.get('params', {}).items():
             p = prename.get(p0, p0)
             if p in (n.get('unread_params') or []):
-                not_checked.append('Type "%s": value of "%s" could not be read after the rebuild.' % (shown, p))
-                continue
+                continue        # reported above
             if p not in n.get('params', {}):
                 if nfacts is None:
                     not_checked.append('Type "%s": value of "%s" could not be read after the rebuild.' % (shown, p))
@@ -490,6 +505,8 @@ def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None, 
         for p0, v in (r.get('texts') or {}).items():
             p = prename.get(p0, p0)
             w = (n.get('texts') or {}).get(p)
+            if p in (n.get('unread_params') or []):
+                continue        # reported above
             if w is None:
                 if (v or '') and (nfacts is None or p in nfacts):
                     _issue(issues, 'WARNING', 'Type "%s": text parameter "%s" has no value, the original is "%s".' % (shown, p, v), A_REVIEW)
@@ -595,6 +612,8 @@ def verdict(report, ref, new, rename=None, note=None):
         _issue(issues, 'FAIL', 'Reference plane not rebuilt: %s' % m, A_DRIVE)
     for m in c.get('auto_failed', []):
         nc.append('Automatic sketch dimensions were not all restored (%s), so how free ends follow the parameters is unverified.' % m)
+    if c.get('unregistered'):
+        nc.append('%d rebuilt constraint(s) could not be registered, so their survival is unverified.' % c['unregistered'])
     if c.get('lost_on_join'):
         nc.append('%d rebuilt constraint(s) disappeared when solids were joined or cut, and which ones is not known.' % c['lost_on_join'])
     if c.get('auto_skipped'):

@@ -26,7 +26,7 @@ def tp(vol=10.0, w=2.0):
             'nested': [{'family': 'Flange', 'type': 'Std', 'mirrored': False, 'origin': [1, 0, 0], 'bx': [1, 0, 0], 'bz': [0, 0, 1]}],
             'params': {'Width': w, 'Weight': 12.0}, 'texts': {'Model': 'A1'}}
 def fp():
-    return {'schema': 2, 'types_total': 2, 'combos': [2], 'combo_sets': [[1, 2]], 'types': {'A': tp(), 'B': tp(20.0, 4.0)},
+    return {'schema': 3, 'types_total': 2, 'combos': [2], 'combo_sets': [[1, 2]], 'types': {'A': tp(), 'B': tp(20.0, 4.0)},
             'param_facts': {'Model': {'instance': False, 'reporting': False, 'formula': None, 'shared': False, 'guid': None, 'builtin': False},
                             'Width': {'instance': False, 'reporting': False, 'formula': None, 'shared': False, 'guid': None, 'builtin': False},
                             'Weight': {'instance': False, 'reporting': False, 'formula': 'Width * 6', 'shared': True, 'guid': 'g-1', 'builtin': False}}}
@@ -37,7 +37,7 @@ def report(**kw):
          'constraints': {'driving_lost': [], 'locks_lost': 0, 'sketch_skipped': 0, 'failed': []},
          'flex': {'driving_removed': [], 'locks_removed': 0, 'types_refused': [], 'remove_failed': []},
          'driving_params': ['Width'], 'expected': {'types': 2, 'connectors': 1, 'nested': 1},
-         'combo_expected': [{'ids': [1, 2], 'base': 2}]}
+         'combo_expected': [{'ids': [1, 2], 'base': 2, 'src': [1, 2]}]}
     for k, v in kw.items():
         if k in ('constraints', 'flex') and v is not None:
             r[k].update(v)
@@ -122,7 +122,7 @@ case('driving value missing, parameter exists', 'FAIL', new=mod(lambda f: f['typ
 case('non-driving value missing', 'WARNING', new=mod(lambda f: f['types']['A']['params'].pop('Weight')))
 case('text value missing', 'WARNING', new=mod(lambda f: f['types']['A']['texts'].pop('Model')))
 case('value missing, facts unreadable', 'NOT CHECKED', new=mod(lambda f: (f['types']['A']['params'].pop('Width'), f.update(param_facts=None))))
-one = lambda nm: {'schema': 2, 'types_total': 1, 'combos': [2], 'combo_sets': [[1, 2]], 'types': {nm: tp()}, 'param_facts': fp()['param_facts']}
+one = lambda nm: {'schema': 3, 'types_total': 1, 'combos': [2], 'combo_sets': [[1, 2]], 'types': {nm: tp()}, 'param_facts': fp()['param_facts']}
 case('single type, wrong name', 'FAIL', ref=one('A'), new=one('Zzz'), expected={'types': 1, 'connectors': 1, 'nested': 1})
 case('source without named type', 'PASS', ref=one('(default)'), new=one('Tank'), expected={'types': 1, 'connectors': 1, 'nested': 1})
 # ---- live findings, 23 Dec
@@ -130,7 +130,7 @@ case('void not cutting (join/cut group missing)', 'FAIL', new=mod(lambda f: f.up
 case('join/cut not recorded in package', 'NOT CHECKED', ref=mod(lambda f: f.pop('combos')))
 case('join/cut failed while rebuilding', 'FAIL', combos_fail=['join/cut of forms [1, 2]: x'])
 case('loop split inside its own group', 'WARNING', new=mod(lambda f: f.update(combos=[3], combo_sets=[[1, 2, 9]])),
-     combo_expected=[{'ids': [1, 2, 9], 'base': 2}])
+     combo_expected=[{'ids': [1, 2, 9], 'base': 2, 'src': [1, 2]}])
 case('group larger than recorded', 'FAIL', new=mod(lambda f: f.update(combos=[3], combo_sets=[[1, 2, 9]])))
 case('membership unknown, sizes equal', 'NOT CHECKED', combo_expected=None)
 case('centring (EQ) constraint lost', 'FAIL', constraints={'eq_lost': ['equal (EQ) dimension: reference not found']})
@@ -140,7 +140,7 @@ def rect(f):
         t['connectors'][0].update(shape='Rectangular', width=1.0, height=0.5, xdir=[0, 1, 0]); t['connectors'][0].pop('radius')
 def two_groups(f):
     f.update(combos=[5, 11], combo_sets=[[1, 2, 3, 4, 5], list(range(10, 21))])
-AT12 = [{'ids': [1, 2, 3, 4, 5], 'base': 5}, {'ids': list(range(10, 21)) + [30, 31], 'base': 11}]
+AT12 = [{'ids': [1, 2, 3, 4, 5], 'base': 5, 'src': [1, 2, 3, 4, 5]}, {'ids': list(range(10, 21)) + [30, 31], 'base': 11, 'src': list(range(10, 21))}]
 case('1 round size unreadable in original, rebuilt doubled', 'NOT CHECKED', ref=mod(lambda f: f['types']['A']['connectors'][0].pop('radius')),
      new=mod(lambda f: f['types']['A']['connectors'][0].update(radius=0.5)))
 case('1 round size unreadable after rebuild', 'NOT CHECKED', new=mod(lambda f: f['types']['A']['connectors'][0].pop('radius')))
@@ -175,6 +175,24 @@ case('4 small family, 4 % volume missing', 'FAIL', ref=small(0.024990), new=smal
 case('4 small family, repeat-measurement noise', 'PASS', ref=small(0.024990), new=small(0.024991))
 case('constraints: reference plane not rebuilt', 'FAIL', constraints={'planes_failed': ['late reference planes: x']})
 case('constraints: automatic dimensions not restored', 'NOT CHECKED', constraints={'auto_failed': ['3 of 27']})
+# ---- Codex re-review, 24 Dec (second): incomplete measurements must never be certified
+def unread_text(f, name):
+    f['types']['A']['texts'].pop(name, None); f['types']['A'].setdefault('unread_params', []).append(name)
+def empty_text(f):
+    for t in f['types'].values():
+        t['texts']['Manufacturer'] = ''
+    f['param_facts']['Manufacturer'] = dict(f['param_facts']['Model'])
+case('5 empty text in original, unreadable after rebuild', 'NOT CHECKED', ref=mod(empty_text), new=mod(lambda f: (empty_text(f), unread_text(f, 'Manufacturer'))))
+case('5 unidentified read error after rebuild', 'NOT CHECKED', new=mod(lambda f: f['types']['A'].update(unread_params=['?'])))
+case('5 numeric unset in original, unreadable after rebuild', 'NOT CHECKED', ref=mod(lambda f: f['types']['A']['params'].pop('Weight')),
+     new=mod(lambda f: (f['types']['A']['params'].pop('Weight'), f['types']['A'].update(unread_params=['Weight']))))
+case('5 an edge of the geometry unreadable in original', 'NOT CHECKED', ref=mod(lambda f: f['types']['A'].update(geom_unread=1)))
+case('5 package measured without read-error records (schema 2)', 'NOT CHECKED', ref=mod(lambda f: f.update(schema=2)))
+case('5 schema 2 with a real defect is still FAIL', 'FAIL', ref=mod(lambda f: f.update(schema=2)), new=mod(lambda f: f['types']['B'].update(volume=18.0)))
+case('6 package groups disagree with the measured original', 'FAIL', ref=mod(lambda f: f.update(combo_sets=[[1, 3]])))
+case('6 original group members not recorded', 'NOT CHECKED', ref=mod(lambda f: f.pop('combo_sets')))
+case('7 driver deleted after it was made', 'FAIL', constraints={'driving_lost': ['Width (made, then deleted by Revit during a later step)']})
+case('7 constraint could not be registered', 'NOT CHECKED', constraints={'unregistered': 1})
 def ren(f):
     f['param_facts']['Weight (family)'] = f['param_facts'].pop('Weight')
     for t in f['types'].values():

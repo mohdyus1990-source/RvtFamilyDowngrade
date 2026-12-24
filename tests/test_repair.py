@@ -8,23 +8,31 @@ class _Any(types.ModuleType):
         if n.startswith('__'):
             raise AttributeError(n)
         return type(n, (object,), {})
-for m in ('Autodesk', 'Autodesk.Revit', 'Autodesk.Revit.DB', 'System', 'System.Collections', 'System.Collections.Generic'):
+for m in ('Autodesk', 'Autodesk.Revit', 'Autodesk.Revit.DB', 'System', 'System.Collections', 'System.Collections.Generic', 'System.IO', 'clr',
+          'Autodesk.Revit.DB.Plumbing', 'Autodesk.Revit.DB.Mechanical', 'Autodesk.Revit.DB.Electrical', 'Autodesk.Revit.DB.Structure'):
     sys.modules[m] = _Any(m); sys.modules[m].__path__ = []
 sys.modules['Autodesk'].Revit = sys.modules['Autodesk.Revit']
 sys.modules['Autodesk.Revit'].DB = sys.modules['Autodesk.Revit.DB']
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'lib'))
 from rfd import constraints as C
+import builtins
+def _unstub(mod):
+    """The stub answers every name, so ensure_db_names also replaces Python built-ins: put those back."""
+    for n in dir(builtins):
+        if n in mod.__dict__ and mod.__dict__[n] is not getattr(builtins, n):
+            mod.__dict__[n] = getattr(builtins, n)
+_unstub(C)
 
 
 class World(object):
-    """A fake family: `alive` constraint ids, and a rule that says whether the types switch."""
+    """A fake family: `alive` element ids, a rule that says whether the types switch, and what Revit deletes
+    together with an element."""
     def __init__(self, created, switches, cascade=None):
         self.created = created
         self.alive = set(c[0] for c in created)
         self.switches = switches            # f(alive) -> True when every type switches
         self.cascade = cascade or {}        # id -> other ids Revit deletes with it
         self.stack = []
-        self.rolled_back = 0
 
 class Group(object):
     def __init__(self, doc, name):
@@ -32,15 +40,24 @@ class Group(object):
     def Start(self):
         self.w.stack.append(set(self.w.alive))
     def RollBack(self):
-        self.w.alive = self.w.stack.pop(); self.w.rolled_back += 1
+        self.w.alive = self.w.stack.pop()
     def Assimilate(self):
         self.w.stack.pop()
+
+class Id(object):
+    def __init__(self, v):
+        self.Value = v
 
 class Doc(object):
     def __init__(self, w):
         self.w = w
     def GetElement(self, i):
         return object() if i in self.w.alive else None
+    def Delete(self, i):
+        gone = set([i]) | set(self.w.cascade.get(i, []))
+        gone &= self.w.alive
+        self.w.alive -= gone
+        return [Id(k) for k in gone]
 
 class FM(object):
     CurrentType = None
@@ -48,23 +65,31 @@ class FM(object):
 class B(object):
     pass
 
-def run(created, switches, cascade=None):
+def fake_run(doc, name, fn, h=None):
+    """Like txn.run: the function runs in a transaction that is rolled back when it raises."""
+    keep = set(doc.w.alive)
+    try:
+        return fn(), None
+    except Exception as ex:
+        doc.w.alive = keep
+        return None, str(ex)
+
+def world(created, switches=lambda alive: True, cascade=None):
     w = World(created, switches, cascade)
-    b = B(); b.doc = Doc(w); b.fm = FM(); b.created_constraints = created
+    b = B(); b.doc = Doc(w); b.fm = FM(); b.created_constraints = list(created); b.created_src = {}
     b.form_map = {}; b.rp_map = {}; b.rl_map = {}; b.inst_map = {}; b.extra_forms = {}
     failing = set(c[0] for c in created)
     C.DB.TransactionGroup = Group
     C.ElementId = lambda i: i
+    C.eid = lambda i: i.Value if hasattr(i, 'Value') else i
     C._switch_all = lambda bb: None if w.switches(w.alive) else ('T', failing, 'refused')
     C._switch_one = lambda bb, t: None if w.switches(w.alive) else 'refused'
-    def delete_checked(bb, cid, protected, name):
-        gone = set([cid]) | set(w.cascade.get(cid, []))
-        if gone & protected:
-            return False, 'would also delete protected'
-        w.alive -= gone
-        return True, None
-    C._delete_checked = delete_checked
-    C.txn.run = lambda doc, name, fn, h=None: (True, None)
+    C.txn.run = fake_run
+    return w, b
+
+def run(created, switches, cascade=None):
+    """The production repair, with the production deletion helper."""
+    w, b = world(created, switches, cascade)
     C.flex_repair(b)
     return w, b.flex
 
@@ -100,6 +125,53 @@ check('plain locks are not enough: all of them restored', w.alive == {1, 4, 5} a
 w, f = run([LAB, PLAIN], lambda alive: True)
 check('nothing refused: nothing touched', w.alive == {1, 2} and f['locks_removed'] == 0 and not f['types_refused'])
 
+P6, P7 = (6, False, set(), False), (7, False, set(), False)
+w, f = run([LAB, P6, P7], lambda alive: 6 not in alive, cascade={6: [7]})
+check('a plain lock that takes another plain lock with it: both counted', w.alive == {1} and f['locks_removed'] == 2)
+
+# ---- the retry that removes automatic dimensions must not take anything else with it
+w, b = world([LAB, (102, False, set(), False)], cascade={102: [1]})
+res, err = C._drop_autos(b, [102])
+check('retry: removing an automatic dimension that would take a driver is rolled back', err is not None and w.alive == {1, 102})
+w, b = world([LAB, (102, False, set(), False), (104, False, set(), False)], cascade={102: [104]})
+res, err = C._drop_autos(b, [102, 104])
+check('retry: automatic dimensions that go together are removed', err is None and w.alive == {1})
+
+# ---- audit: a constraint that vanished after it was made is a recorded loss
+w, b = world([LAB, PLAIN, EQ])
+w.alive -= {1, 3, 2}
+rep = {'locks_lost': 0, 'driving_lost': [], 'eq_lost': []}
+C.audit(b, rep); C.audit(b, rep)
+check('audit: lost driver, EQ and lock each recorded once', len(rep['driving_lost']) == 1 and len(rep['eq_lost']) == 1 and rep['locks_lost'] == 1)
+w, b = world([LAB, PLAIN]); w.alive -= {2}; b.removed_by_repair = {2}
+rep = {'locks_lost': 0, 'driving_lost': [], 'eq_lost': []}
+C.audit(b, rep)
+check('audit: a lock removed by the repair is not counted twice', rep['locks_lost'] == 0)
+
+# ---- registration: a driver is protected even when its details cannot be read
+class Label(object):
+    class Definition(object):
+        Name = 'Width'
+class BadRefs(object):
+    Id = Id(55)
+    FamilyLabel = Label()
+    @property
+    def References(self):
+        raise Exception('cannot read')
+w, b = world([])
+b._cur_dim = 9
+C._record(b, BadRefs(), True)
+check('register: label kept when its references cannot be read', b.created_constraints == [(55, 'Width', set(), False)]
+      and 55 in C._protected_ids(b, b.created_constraints))
+class NoId(object):
+    @property
+    def Id(self):
+        raise Exception('gone')
+w, b = world([PLAIN], lambda alive: 2 not in alive)
+C._record(b, NoId(), True)
+C.flex_repair(b)
+check('register: when a constraint cannot be registered, no lock is removed', w.alive == {2} and b.flex['types_refused'] and b.flex['locks_removed'] == 0)
+
 A = lambda **k: dict({'class': 'LinearDimension', 'view': None, 'label': None, 'locked': False, 'equal': 'False',
                       'refs': [{'t': 'refline'}, {'t': 'rp'}]}, **k)
 check('automatic: line end to plane, read as unlocked', C._is_auto(A()))
@@ -107,5 +179,16 @@ check('not automatic: lock state unreadable', not C._is_auto(A(locked=None)))
 check('not automatic: two planes only', not C._is_auto(A(refs=[{'t': 'rp'}, {'t': 'rp'}])))
 check('not automatic: has a view', not C._is_auto(A(view='Front')))
 check('not automatic: locked', not C._is_auto(A(locked=True)))
+from rfd import builder as _B
+_unstub(_B)
+Builder = _B.Builder
+bb = Builder.__new__(Builder); bb.report = {'param_rename': {'Voltage': 'Voltage (family)'}}
+bb.src_param_names = {'Voltage', 'Voltage Drop', 'Width', 'Table'}
+F = lambda f: bb._formula_for_here(f)[0]
+check('formula: reference rewritten', F('Voltage * 2') == '[Voltage (family)] * 2')
+check('formula: longer name left alone', F('Voltage Drop + Voltage') == 'Voltage Drop + [Voltage (family)]')
+check('formula: quoted text left alone', F('if(Voltage > 0 V, "Voltage", "Off")') == 'if([Voltage (family)] > 0 V, "Voltage", "Off")')
+check('formula: lookup column names left alone', F('size_lookup(Table, "Voltage", 0 V, Width)') == 'size_lookup(Table, "Voltage", 0 V, Width)')
+check('formula: already bracketed', F('[Voltage] / 3') == '[Voltage (family)] / 3')
 print('\n%d wrong' % bad)
 sys.exit(1 if bad else 0)

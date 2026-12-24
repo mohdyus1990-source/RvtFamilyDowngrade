@@ -444,20 +444,66 @@ def _convert_sketch_refs(b, dim):
 
 
 def _record(b, el, labelled, converted=False):
+    """Register a rebuilt constraint. The id and whether it is a driver are recorded first; the optional
+    details (label name, what it touches) can fail without the constraint going unprotected."""
     try:
-        refs = set()
+        cid = eid(el.Id)
+    except Exception:
+        b.unregistered = getattr(b, 'unregistered', 0) + 1
+        return
+    name = False
+    if labelled:
+        name = 'labelled or EQ dimension'
+        try:
+            lab = el.FamilyLabel
+            name = lab.Definition.Name if lab is not None else 'EQ centring dimension'
+        except Exception:
+            pass
+    refs = set()
+    try:
         for r in el.References:
             refs.add(eid(r.ElementId))
-        name = None
-        if labelled:
-            try:
-                name = el.FamilyLabel.Definition.Name
-            except Exception:
-                name = 'EQ centring dimension'
-        b.created_constraints.append((eid(el.Id), name if labelled else False, refs, converted))
-        b.created_src[eid(el.Id)] = getattr(b, '_cur_dim', None)
     except Exception:
         pass
+    b.created_constraints.append((cid, name, refs, converted))
+    b.created_src[cid] = getattr(b, '_cur_dim', None)
+
+
+def _drop_autos(b, ids):
+    """Delete the plain dimensions that stand in for automatic sketch dimensions, and nothing else: if Revit
+    would delete any other element with them, the whole deletion is rolled back. Returns (result, error)."""
+    def drop():
+        allowed = set(ids)
+        for i in ids:
+            if b.doc.GetElement(ElementId(i)) is None:
+                continue
+            for k in b.doc.Delete(ElementId(i)):
+                if eid(k) not in allowed:
+                    raise Exception('removing an automatic dimension would also delete another element')
+        return True
+    return txn.run(b.doc, 'RFD constraint', drop)
+
+
+def audit(b, rep):
+    """After a step that can delete elements: every rebuilt constraint must still exist. A missing driver
+    or EQ is recorded as lost (FAIL), a missing plain lock as a lost lock. Each loss is recorded once."""
+    seen = getattr(b, '_audited', None)
+    if seen is None:
+        seen = b._audited = set()
+    for cid, labelled, refs, conv in getattr(b, 'created_constraints', []):
+        if cid in seen:
+            continue
+        if b.doc.GetElement(ElementId(cid)) is not None:
+            continue
+        seen.add(cid)
+        if cid in getattr(b, 'removed_by_repair', set()):
+            continue
+        if labelled == 'EQ centring dimension':
+            rep.setdefault('eq_lost', []).append('equal (EQ) dimension: made, then deleted by Revit during a later step')
+        elif labelled:
+            rep.setdefault('driving_lost', []).append('%s (made, then deleted by Revit during a later step)' % labelled)
+        else:
+            rep['locks_lost'] = rep.get('locks_lost', 0) + 1
 
 
 def _is_auto(dim):
@@ -804,7 +850,7 @@ def rebuild(b, only=None):
         if not done and autos_made and src_dim.get('id') not in retried:
             retried.add(src_dim.get('id'))
             gone = [i for i, a in autos_made]
-            dres, derr = txn.run(doc, 'RFD constraint', lambda: [doc.Delete(ElementId(i)) for i in gone] and True)
+            dres, derr = _drop_autos(b, gone)
             if derr is None:
                 # removed: make this constraint again, then the automatic dimensions again
                 rep['auto_ok'] = rep.get('auto_ok', 0) - len(autos_made)
@@ -832,6 +878,9 @@ def rebuild(b, only=None):
                 rep['driving_lost'].append('%s (%s)' % (dim['label'], err))
             else:
                 rep['locks_lost'] += 1
+    audit(b, rep)
+    if getattr(b, 'unregistered', 0):
+        rep['unregistered'] = b.unregistered
     if rep.get('auto_retries') and len(autos_made) < auto_peak:
         rep.setdefault('auto_failed', []).append('%d of %d restored after a retry' % (len(autos_made), auto_peak))
     return rep
@@ -887,8 +936,10 @@ def _protected_ids(b, created):
 
 
 def _delete_checked(b, cid, protected, name):
-    """Delete one lock. Returns (ok, why). Refused (and rolled back) when Revit would delete anything
-    protected along with it."""
+    """Delete one lock. Returns (ok, why, gone): gone is every id Revit deleted with it. Refused (and rolled
+    back) when anything protected would go too."""
+    box = {'gone': set()}
+
     def fn():
         gone = set()
         for i in b.doc.Delete(ElementId(cid)):
@@ -898,9 +949,11 @@ def _delete_checked(b, cid, protected, name):
         hit = gone & protected
         if hit:
             raise Exception('deleting it would also delete %d protected element(s)' % len(hit))
+        box['gone'] = gone
         return True
     res, err = txn.run(b.doc, name, fn)
-    return (err is None and res is True), err
+    ok = err is None and res is True
+    return ok, err, (box['gone'] if ok else set())
 
 
 def flex_repair(b, max_steps=40):
@@ -913,8 +966,13 @@ def flex_repair(b, max_steps=40):
     created = list(getattr(b, 'created_constraints', []))
     start = b.fm.CurrentType
     first = _switch_all(b)
-    if first is not None:
+    if first is not None and getattr(b, 'unregistered', 0):
+        # a rebuilt constraint could not be registered, so it cannot be protected: no lock is removed
+        b.flex['types_refused'].append('%s: %s' % (first[0], first[2]))
+        notes.append('type "%s" cannot be switched to: %s (no repair: a constraint could not be registered)' % (first[0], first[2]))
+    elif first is not None:
         protected = _protected_ids(b, created)
+        plain_ids = set(c[0] for c in created if not c[1])
         removed = []
         last = first
         repaired = False
@@ -936,7 +994,7 @@ def flex_repair(b, max_steps=40):
                     g2 = DB.TransactionGroup(b.doc, 'RFD lock trial')
                     g2.Start()
                     try:
-                        ok, why = _delete_checked(b, cand[0], protected, 'RFD trial')
+                        ok, why, gone = _delete_checked(b, cand[0], protected, 'RFD trial')
                         good = ok and _switch_one(b, tname) is None
                     finally:
                         g2.RollBack()
@@ -950,7 +1008,7 @@ def flex_repair(b, max_steps=40):
                         g2 = DB.TransactionGroup(b.doc, 'RFD lock trial')
                         g2.Start()
                         try:
-                            ok, why = _delete_checked(b, cand[0], protected, 'RFD trial')
+                            ok, why, gone = _delete_checked(b, cand[0], protected, 'RFD trial')
                         finally:
                             g2.RollBack()
                         if ok:
@@ -958,12 +1016,14 @@ def flex_repair(b, max_steps=40):
                             break
                 if chosen is None:
                     break
-                ok, why = _delete_checked(b, chosen[0], protected, 'RFD remove lock')
+                ok, why, gone = _delete_checked(b, chosen[0], protected, 'RFD remove lock')
                 if not ok:
                     b.flex['remove_failed'].append('%d: %s' % (chosen[0], why))
                     break
-                removed.append((chosen[0], tname))
-                created = [c for c in created if c[0] != chosen[0]]
+                # every plain lock Revit deleted with it counts as removed
+                for k in sorted(gone & plain_ids):
+                    removed.append((k, tname))
+                created = [c for c in created if c[0] not in gone]
             else:
                 repaired = _switch_all(b) is None
         finally:
@@ -972,6 +1032,7 @@ def flex_repair(b, max_steps=40):
             else:
                 tg.RollBack()
         if repaired:
+            b.removed_by_repair = set(k for k, t in removed)
             b.flex['locks_removed'] = len(removed)
             for cid, tname in removed:
                 notes.append('removed lock %d: it blocked type "%s"' % (cid, tname))
