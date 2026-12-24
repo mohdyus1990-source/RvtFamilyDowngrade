@@ -50,18 +50,35 @@ def build_family(app, D, pkg_dir, docs, target_doc=None, tweaks=None):
             b.build_params()
             b.build_ref_planes(create=False)
             b.build_forms()
-            b.build_combinations()
             b.build_refs_in_order()
-            b.build_free_curves()
-            b.build_nested()
-            b.build_connectors()
-            b.import_size_tables(pkg_dir)
             return True
         ok, err = txn.run(b.doc, 'RFD rebuild', main, h)
         b.report['deleted_on_commit'] = h.log
         if err:
             raise Exception('%s: main build failed - %s' % (D.get('family_name'), err))
+        # Some locks of the original sit on a face that Join / Cut Geometry removes (a face of the void itself,
+        # or the part of a face that the void cuts away). Those are made now, while every solid and void still
+        # has its own faces; they survive the join. All other constraints are made after it, as before.
+        pre = constraints.rebuild_before_join(b)
+        h2 = txn.DeleteOnError()
+
+        def joins():
+            before = constraints.alive_count(b)
+            b.build_combinations()
+            b.doc.Regenerate()
+            b.lost_on_join = before - constraints.alive_count(b)
+            b.build_free_curves()
+            b.build_nested()
+            b.build_connectors()
+            b.import_size_tables(pkg_dir)
+            return True
+        ok, err = txn.run(b.doc, 'RFD join and connectors', joins, h2)
+        b.report['deleted_on_commit'] = list(b.report['deleted_on_commit']) + list(h2.log)
+        if err:
+            raise Exception('%s: join / connector step failed - %s' % (D.get('family_name'), err))
         b.report['constraints'] = constraints.rebuild(b)
+        if getattr(b, 'lost_on_join', 0) > 0:
+            b.report['constraints']['lost_on_join'] = b.lost_on_join
         b.set_formulas()
         for m in constraints.flex_repair(b):
             b.report['limits' if m.startswith('removed') else 'warnings'].append(m)
@@ -152,6 +169,7 @@ def rebuild_package(app, pkg_dir, out_dir=None, save=True, progress=None):
             if not save:
                 _check(b.report, refs[name], b.doc, renames[name])
             reports[name] = b.report
+            docs[name] = b.doc          # registered before saving, so a failed save still gets it closed
             if save:
                 path = os.path.join(out_dir if name == root else nested_dir, safe_name(name) + '.rfa')
                 paths[name] = path

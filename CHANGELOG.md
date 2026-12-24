@@ -21,6 +21,13 @@
 - The original's automatic sketch dimensions are rebuilt as plain dimensions, so Revit does not tie free ends to
   a plane that a parameter moves. Such planes are made after the other locks.
 - Arcs are aligned only in a view that looks straight at their plane.
+- After the release review of 24 Dec: unreadable sizes, values and geometry are reported as NOT CHECKED instead of
+  being skipped; PASS needs every expected type and connector verified; connector roll compared.
+- Join / cut compared by members, not by group size. Volume tolerance 0.2 % (floor 0.00001 ft3).
+- A renamed parameter is found by its original name for labels, links and formulas.
+- Type-switch repair removes plain locks only, and is undone if it does not free every type.
+- Locks on curved faces. Locks on a face that a join or cut removes are made before the join.
+- Constraints to the template's host block are rebuilt on the older template's host block.
 
 ## 0.2.1 - in testing
 

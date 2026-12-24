@@ -114,3 +114,10 @@ All four families exported with the final exporter and rebuilt. No hand-typed da
 Checker fix: a form split into one form per profile loop made a join/cut group larger and gave a false FAIL on
 AT12. The split count is now recorded and only that exact difference is accepted (WARNING).
 Offline logic tests: 79 of 79.
+
+## After the release review - 24 Dec 2026
+
+See `CODEX_RESPONSE_v022.md`. With the volume tolerance tightened, OS2 MCP first came out FAIL (STANDARD type 5 %
+short): three locks sat on faces that the join removes. Fixed by making those locks before the join.
+All four families: WARNING, all types and connectors verified, join/cut membership matches, no lock removed by
+repair in a root family. Offline: 101 of 101 and 12 of 12.

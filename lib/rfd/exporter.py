@@ -91,6 +91,15 @@ class _Exporter(object):
             return None
         if isinstance(g, PlanarFace):
             return {'origin': xyz(g.Origin), 'normal': xyz(g.FaceNormal)}
+        if isinstance(g, CylindricalFace):
+            # a curved face (profile arc): found again by radius, axis and a point on it
+            try:
+                bb = g.GetBoundingBox()
+                uv = UV((bb.Min.U + bb.Max.U) / 2.0, (bb.Min.V + bb.Max.V) / 2.0)
+                return {'origin': xyz(g.Evaluate(uv)), 'normal': xyz(g.ComputeNormal(uv)),
+                        'cyl': {'axis': xyz(g.Axis), 'center': xyz(g.Origin), 'radius': g.get_Radius(0).GetLength()}}
+            except Exception:
+                return None
         return None
 
     # ---------- sections ----------
@@ -167,6 +176,9 @@ class _Exporter(object):
         for e in FilteredElementCollector(self.doc).OfClass(cls):
             if not DocumentValidation.CanDeleteElement(self.doc, e.Id):
                 self.template_host += 1
+                if not hasattr(self, 'template_host_ids'):
+                    self.template_host_ids = []
+                self.template_host_ids.append(eid(e.Id))
                 continue
             yield e
 
@@ -505,6 +517,7 @@ class _Exporter(object):
         self.dimensions(data)
         self.size_tables(data)
         data['template_host_forms_skipped'] = self.template_host
+        data['template_host_form_ids'] = getattr(self, 'template_host_ids', [])
         bmin = None; bmax = None
         for e in FilteredElementCollector(self.doc).WhereElementIsNotElementType().ToElements():
             if isinstance(e, GenericForm) or isinstance(e, FamilyInstance):

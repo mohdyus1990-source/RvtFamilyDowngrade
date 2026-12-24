@@ -12,13 +12,121 @@ _edn(globals(), __file__)
 KINDS_OK = ('rp', 'level', 'refline', 'inst', 'face')
 
 
+def _label_param(b, name):
+    return b.param(name) if hasattr(b, 'param') else b.fm.get_Parameter(name)
+
+
+def _host_ids(b):
+    """Ids, in the original, of the stand-in host block of a face-based template (not exported)."""
+    ids = b.D.get('template_host_form_ids')
+    if ids is not None:
+        return set(ids)
+    if not b.D.get('template_host_forms_skipped'):
+        return set()
+    return None         # older package: only a count was recorded
+
+
+def _is_host_ref(b, r):
+    if r.get('t') != 'face' or r.get('combo') or r.get('elem_id') in b.form_data:
+        return False
+    ids = _host_ids(b)
+    if ids is None:
+        known = set(f['id'] for f in b.D.get('forms', []))
+        return r.get('elem_id') not in known
+    return r.get('elem_id') in ids
+
+
+def _host_forms(b):
+    out = []
+    for f in FilteredElementCollector(b.doc).OfClass(GenericForm):
+        try:
+            if not DocumentValidation.CanDeleteElement(b.doc, f.Id):
+                out.append(f)
+        except Exception:
+            pass
+    return out
+
+
+def alive_count(b):
+    n = 0
+    for c in getattr(b, 'created_constraints', []):
+        if b.doc.GetElement(ElementId(c[0])) is not None:
+            n += 1
+    return n
+
+
+def _void_face(b, r):
+    """A face that a cut leaves on a solid is a face of the void, seen from the other side."""
+    o = X(r['origin']); n = X(r['normal'])
+    opt = Options(); opt.ComputeReferences = True
+    best = None
+    for el in (b.form_map or {}).values():
+        try:
+            if el.IsSolid:
+                continue
+            ge = el.get_Geometry(opt)
+        except Exception:
+            continue
+        for g in ge or []:
+            if not isinstance(g, Solid):
+                continue
+            for f in g.Faces:
+                if not isinstance(f, PlanarFace) or f.FaceNormal.Negate().DotProduct(n) < 0.999:
+                    continue
+                if abs((o - f.Origin).DotProduct(f.FaceNormal)) > 1e-4:
+                    continue
+                ir = f.Project(o)
+                lat = ir.Distance if ir is not None else 1e3
+                if lat < 1e-3 and (best is None or lat < best[0]):
+                    best = (lat, f)
+    return best[1] if best is not None else None
+
+
+def _cyl_face(b, r, joined_only=False):
+    """The rebuilt curved face that matches an exported one: same radius, axis direction and a shared point."""
+    cy = r['cyl']
+    pt = X(r['origin']); ax = X(cy['axis']).Normalize()
+    opt = Options(); opt.ComputeReferences = True
+    els = []
+    if not r.get('combo') and r.get('elem_id') in (b.form_map or {}):
+        els.append(b.form_map[r['elem_id']])
+    elif not joined_only:
+        els.extend((b.form_map or {}).values())
+    for gc in FilteredElementCollector(b.doc).OfClass(GeomCombination):
+        els.append(gc)
+    best = None
+    for el in els:
+        try:
+            ge = el.get_Geometry(opt)
+        except Exception:
+            continue
+        if ge is None:
+            continue
+        for g in ge:
+            if not isinstance(g, Solid):
+                continue
+            for f in g.Faces:
+                if not isinstance(f, CylindricalFace):
+                    continue
+                try:
+                    if abs(f.get_Radius(0).GetLength() - cy['radius']) > 1e-4 or abs(abs(f.Axis.DotProduct(ax)) - 1) > 1e-4:
+                        continue
+                    ir = f.Project(pt)
+                    dist = ir.Distance if ir is not None else 1e3
+                except Exception:
+                    continue
+                if dist < 1e-4 and (best is None or dist < best[0]):
+                    best = (dist, f)
+    return best[1] if best is not None else None
+
+
 def _level(doc):
     for lv in FilteredElementCollector(doc).OfClass(Level):
         return lv
     return None
 
 
-def resolve(b, r):
+def resolve(b, r, joined_only=False):
     doc = b.doc
     t = r.get('t')
     if t == 'rp':
@@ -53,12 +161,22 @@ def resolve(b, r):
         if r['index'] < lst.Count:
             return lst[r['index']]
         return None
+    if t == 'face' and r.get('cyl'):
+        f = _cyl_face(b, r, joined_only)
+        return f.Reference if f is not None else None
     if t == 'face':
         if r.get('combo'):
             f = b.find_face(X(r['origin']), X(r['normal']), None, tol=1e-4)
+            if f is None and not joined_only:
+                f = _void_face(b, r)
             return f.Reference if f is not None else None
         el = b.form_map.get(r['elem_id'])
         if el is None:
+            if _is_host_ref(b, r):
+                # the same face on the host block that the older template brings itself
+                hf = _host_forms(b)
+                f = b.find_face(X(r['origin']), X(r['normal']), hf, tol=1e-4) if hf else None
+                return f.Reference if f is not None else None
             return None
         f = b.find_face(X(r['origin']), X(r['normal']), [el], tol=1e-4)
         return f.Reference if f is not None else None
@@ -100,6 +218,11 @@ def _views_for(b, dim):
                     arcn.append(c.Normal)
             except Exception:
                 pass
+        elif r.get('t') == 'face' and r.get('cyl'):
+            try:
+                arcn.append(X(r['cyl']['axis']).Normalize())
+            except Exception:
+                pass
         elif r.get('t') == 'sketch':
             try:
                 sc = r.get('curve') or {}
@@ -124,7 +247,7 @@ def _views_for(b, dim):
         if any(abs(d.DotProduct(vd)) > 0.99 for d in dirs):
             score += 5000.0     # last resort: only when no other view can hold the dimension
         if any(abs(a.DotProduct(vd)) < 0.99 for a in arcn):
-            score += 3000.0
+            continue            # an arc lock made edge-on is accepted by Revit but does not hold
         if not (dim.get('view') and v.Name == dim['view'] and (not dim.get('view_type') or str(v.ViewType) == dim['view_type'])):
             score += 1000.0
         if n is not None and abs(vd.DotProduct(n)) > 0.01:
@@ -222,7 +345,7 @@ def _direct_sketch(b, dim, rep, is_eq):
     if None in refs or len(refs) < 2:
         return False
     fc = b.doc.FamilyCreate
-    label = b.fm.get_Parameter(dim['label']) if dim.get('label') else None
+    label = _label_param(b, dim['label']) if dim.get('label') else None
     if dim.get('label') and label is None:
         return False
     align = dim['class'] == 'Dimension' and len(refs) == 2 and dim.get('locked') and not label
@@ -339,15 +462,20 @@ def _record(b, el, labelled, converted=False):
 
 def _is_auto(dim):
     """An automatic sketch dimension of the original: Revit's own record of what each free end of a
-    reference line is tied to. It has no view, no lock and no label."""
-    if dim.get('label') or dim.get('locked') or str(dim.get('equal')) == 'True' or dim.get('view') is not None:
+    reference line or profile curve is tied to. Positive evidence only: no view, read as unlocked (an
+    unreadable lock state does not qualify), no label, not EQ, and at least one end on a reference line or a
+    profile curve (two planes or levels alone are an ordinary dimension)."""
+    if dim.get('label') or dim.get('locked') is not False or str(dim.get('equal')) == 'True' or dim.get('view') is not None:
         return False
     if dim.get('class') != 'LinearDimension' or len(dim.get('refs') or []) != 2:
         return False
+    line_like = False
     for r in dim['refs']:
         if r.get('t') not in ('refline', 'rp', 'level', 'sketch'):
             return False
-    return True
+        if r.get('t') in ('refline', 'sketch'):
+            line_like = True
+    return line_like
 
 
 def _plain_dim(b, dim):
@@ -380,9 +508,62 @@ def _plain_dim(b, dim):
     return None
 
 
-def rebuild(b):
+def _combo_face_dims(b):
+    out = []
+    for d in b.D.get('dimensions', []):
+        if not (d.get('locked') or d.get('label') or str(d.get('equal')) == 'True'):
+            continue
+        if any(r.get('t') == 'face' and r.get('combo') for r in d['refs']):
+            out.append(d)
+    return out
+
+
+def rebuild_before_join(b):
+    """Make, before Join / Cut Geometry, the constraints whose face will not exist afterwards. Which ones is
+    found by joining inside a group that is rolled back and looking for each face. Returns their ids."""
     b.created_constraints = []
     b.created_src = {}
+    b.pre_built = set()
+    cand = _combo_face_dims(b)
+    combos = b.D.get('combinations') or []
+    if not cand or not combos:
+        return b.pre_built
+    need = set()
+    tg = DB.TransactionGroup(b.doc, 'RFD join probe')
+    tg.Start()
+    try:
+        def probe():
+            for cb in combos:
+                arr = CombinableElementArray()
+                for i in cb['members']:
+                    for el in [b.form_map.get(i)] + list(b.extra_forms.get(i, [])):
+                        if el is not None:
+                            arr.Append(el)
+                if arr.Size >= 2:
+                    b.doc.CombineElements(arr)
+            b.doc.Regenerate()
+            return True
+        res, err = txn.run(b.doc, 'RFD join probe', probe)
+        if err is None:
+            for d in cand:
+                for r in d['refs']:
+                    if r.get('t') == 'face' and r.get('combo') and resolve(b, r, joined_only=True) is None:
+                        need.add(d['id'])
+    finally:
+        tg.RollBack()
+    if need:
+        rep = rebuild(b, only=need)
+        for i in need:
+            if i in b.created_src.values():
+                b.pre_built.add(i)
+        b.pre_rep = rep
+    return b.pre_built
+
+
+def rebuild(b, only=None):
+    if only is None and not hasattr(b, 'pre_built'):
+        b.created_constraints = []
+        b.created_src = {}
     rep = {'locks_ok': 0, 'dims_ok': 0, 'labels_ok': 0, 'angles_ok': 0, 'sketch_skipped': 0, 'other_skipped': 0, 'failed': [],
            # driving_lost: labelled dimensions (a parameter drove the geometry) that were not rebuilt -> FAIL
            # locks_lost: locked, unlabelled constraints that were not rebuilt -> WARNING
@@ -392,6 +573,18 @@ def rebuild(b):
     fc = doc.FamilyCreate
     fm = b.fm
     dims = b.D.get('dimensions', [])
+    if only is not None:
+        dims = [d for d in dims if d.get('id') in only]
+    else:
+        done_before = getattr(b, 'pre_built', set())
+        if done_before:
+            dims = [d for d in dims if d.get('id') not in done_before]
+            pr = getattr(b, 'pre_rep', {})
+            for k in ('locks_ok', 'dims_ok', 'labels_ok', 'angles_ok', 'eq_ok'):
+                rep[k] += pr.get(k, 0)
+            if pr.get('sketch_ok'):
+                rep['sketch_ok'] = pr['sketch_ok']
+            rep['before_join'] = len(done_before)
     # locks first, labelled dimensions last
     order = []
     for d in dims:
@@ -410,7 +603,7 @@ def rebuild(b):
         if _is_auto(d):
             order.append(d)
     # dimensions that end on a late plane (see Builder.late_planes) wait until every other constraint exists
-    late = b.late_planes() if hasattr(b, 'late_planes') else set()
+    late = b.late_planes() if hasattr(b, 'late_planes') and only is None else set()
     if late:
         first = []; second = []
         for d in order:
@@ -422,6 +615,7 @@ def rebuild(b):
         order = first + [None] + second
     autos_made = []
     retried = set()
+    auto_peak = 0
     for dim in order:
         if dim is None:
             # Flex through every type first: Revit then ties each still-free end of a sketch or reference
@@ -435,6 +629,11 @@ def rebuild(b):
             res, err = txn.run(doc, 'RFD late planes', lambda: (b.build_ref_planes(create=True, only=late), doc.Regenerate(), True)[2])
             if err:
                 rep['failed'].append('late reference planes: %s' % err)
+                rep.setdefault('planes_failed', []).append(err)
+            else:
+                missing = [i for i in late if i not in b.rp_map]
+                if missing:
+                    rep.setdefault('planes_failed', []).append('%d plane(s) moved by a parameter were not created' % len(missing))
             rep['late_planes'] = len(late)
             continue
         b._cur_dim = dim.get('id')
@@ -443,6 +642,7 @@ def rebuild(b):
             made = _plain_dim(b, dim)
             if made is not None:
                 autos_made.append((made, dim))
+                auto_peak = max(auto_peak, len(autos_made))
             key = 'auto_ok' if made is not None else 'auto_skipped'
             rep[key] = rep.get(key, 0) + 1
             continue
@@ -498,15 +698,20 @@ def rebuild(b):
             rep.setdefault('template_skipped', 0)
             rep['template_skipped'] += 1
             continue
-        if b.D.get('template_host_forms_skipped') and any(
-                r.get('t') == 'face' and not r.get('combo') and r.get('elem_id') not in b.form_data for r in dim['refs']):
-            # tied to the face-based template's stand-in host, which the older template brings itself
-            rep.setdefault('template_skipped', 0)
-            rep['template_skipped'] += 1
-            continue
+        # A constraint to the face-based template's stand-in host block is rebuilt on the host block of the
+        # older template. If that cannot be done it is reported: a label or EQ as unverified, a lock as lost.
+        on_host = any(_is_host_ref(b, r) for r in dim['refs'])
         refs = []
         for r in dim['refs']:
             refs.append(resolve(b, r))
+        if None in refs and on_host:
+            what = dim.get('label') or ('equal (EQ) dimension' if is_eq else 'lock')
+            if dim.get('label') or is_eq:
+                rep.setdefault('host_unverified', []).append('%s: the matching face of the template host was not found' % what)
+            else:
+                rep['locks_lost'] += 1
+                rep['host_locks_lost'] = rep.get('host_locks_lost', 0) + 1
+            continue
         if None in refs:
             rep['failed'].append('%s %s: reference not found (%s)' % (dim['class'], dim.get('label') or 'lock', kinds))
             if is_eq:
@@ -516,7 +721,10 @@ def rebuild(b):
             else:
                 rep['locks_lost'] += 1
             continue
-        label = fm.get_Parameter(dim['label']) if dim.get('label') else None
+        label = _label_param(b, dim['label']) if dim.get('label') else None
+        if dim.get('label') and label is None:
+            rep['driving_lost'].append('%s (the parameter was not rebuilt)' % dim['label'])
+            continue
         err = 'no view'
         done = False
         for v in _views_for(b, dim):
@@ -596,12 +804,25 @@ def rebuild(b):
         if not done and autos_made and src_dim.get('id') not in retried:
             retried.add(src_dim.get('id'))
             gone = [i for i, a in autos_made]
-            txn.run(doc, 'RFD constraint', lambda: [doc.Delete(ElementId(i)) for i in gone] and True)
-            rep['auto_ok'] = rep.get('auto_ok', 0) - len(autos_made)
-            order.append(src_dim)
-            for i, a in autos_made:
-                order.append(a)
-            autos_made = []
+            dres, derr = txn.run(doc, 'RFD constraint', lambda: [doc.Delete(ElementId(i)) for i in gone] and True)
+            if derr is None:
+                # removed: make this constraint again, then the automatic dimensions again
+                rep['auto_ok'] = rep.get('auto_ok', 0) - len(autos_made)
+                rep['auto_retries'] = rep.get('auto_retries', 0) + 1
+                order.append(src_dim)
+                for i, a in autos_made:
+                    order.append(a)
+                autos_made = []
+                continue
+            # they could not be removed (rolled back, so they are all still there): fall through and record
+            # this constraint as not rebuilt
+        if not done and on_host:
+            what = dim.get('label') or ('equal (EQ) dimension' if is_eq else 'lock')
+            if dim.get('label') or is_eq:
+                rep.setdefault('host_unverified', []).append('%s: %s' % (what, err))
+            else:
+                rep['locks_lost'] += 1
+                rep['host_locks_lost'] = rep.get('host_locks_lost', 0) + 1
             continue
         if not done:
             rep['failed'].append('%s %s: %s' % (dim['class'], dim.get('label') or ('lock' if dim.get('locked') else ''), err))
@@ -611,6 +832,8 @@ def rebuild(b):
                 rep['driving_lost'].append('%s (%s)' % (dim['label'], err))
             else:
                 rep['locks_lost'] += 1
+    if rep.get('auto_retries') and len(autos_made) < auto_peak:
+        rep.setdefault('auto_failed', []).append('%d of %d restored after a retry' % (len(autos_made), auto_peak))
     return rep
 
 
@@ -642,62 +865,120 @@ def _switch_one(b, tname):
     return 'type not found'
 
 
+def _protected_ids(b, created):
+    """Ids that a repair must never delete: labelled and EQ dimensions, and the family's own elements."""
+    out = set()
+    for cid, labelled, refs, conv in created:
+        if labelled:
+            out.add(cid)
+    for mp in ('form_map', 'rp_map', 'rl_map', 'inst_map'):
+        for v in (getattr(b, mp, None) or {}).values():
+            try:
+                out.add(eid(v.Id))
+            except Exception:
+                pass
+    for lst in (getattr(b, 'extra_forms', None) or {}).values():
+        for v in lst:
+            try:
+                out.add(eid(v.Id))
+            except Exception:
+                pass
+    return out
+
+
+def _delete_checked(b, cid, protected, name):
+    """Delete one lock. Returns (ok, why). Refused (and rolled back) when Revit would delete anything
+    protected along with it."""
+    def fn():
+        gone = set()
+        for i in b.doc.Delete(ElementId(cid)):
+            gone.add(eid(i))
+        if cid not in gone:
+            raise Exception('the lock was not deleted')
+        hit = gone & protected
+        if hit:
+            raise Exception('deleting it would also delete %d protected element(s)' % len(hit))
+        return True
+    res, err = txn.run(b.doc, name, fn)
+    return (err is None and res is True), err
+
+
 def flex_repair(b, max_steps=40):
-    """A rebuilt lock can over-constrain the family so Revit refuses some types. Remove the locks that
-    take part in the failure (unlabelled first, newest first) until every type switches. Returns notes."""
+    """A rebuilt lock can over-constrain the family so Revit refuses some types. Only plain locks (no label,
+    not EQ) may be removed, each one first tried inside a group that is rolled back. The whole repair is one
+    group: if every type does not switch at the end, it is undone and all constraints stay as rebuilt.
+    A labelled or EQ dimension is never removed. Returns notes."""
     notes = []
-    b.flex = {'driving_removed': [], 'locks_removed': 0, 'types_refused': [], 'remove_failed': []}
+    b.flex = {'driving_removed': [], 'eq_removed': [], 'locks_removed': 0, 'types_refused': [], 'remove_failed': []}
     created = list(getattr(b, 'created_constraints', []))
     start = b.fm.CurrentType
-    for step in range(max_steps + 1):
-        bad = _switch_all(b)
-        if bad is None:
-            break
-        if step == max_steps:
-            b.flex['types_refused'].append('%s: still refused after %d repairs' % (bad[0], max_steps))
-            break
-        tname, failing, err = bad
-        cands = []
-        for cid, labelled, refs, conv in reversed(created):
-            if b.doc.GetElement(ElementId(cid)) is None:
-                continue
-            hit = cid in failing or bool(refs & failing)
-            if hit:
-                cands.append((not conv, labelled, cid))
-        if not cands:
-            # Revit did not name a rebuilt lock. Try each unlabelled lock in turn (inside a group that is
-            # rolled back) and keep the first one whose removal lets this type switch.
-            found = None
-            pool = [c for c in reversed(created) if not c[1] and b.doc.GetElement(ElementId(c[0])) is not None]
-            pool.sort(key=lambda c: not c[3])
-            for cid, labelled, refs, conv in pool:
-                tg = DB.TransactionGroup(b.doc, 'RFD lock trial')
-                tg.Start()
-                try:
-                    txn.run(b.doc, 'RFD trial', lambda cid=cid: b.doc.Delete(ElementId(cid)) and True)
-                    ok = _switch_one(b, tname) is None
-                finally:
-                    tg.RollBack()
-                if ok:
-                    found = cid
+    first = _switch_all(b)
+    if first is not None:
+        protected = _protected_ids(b, created)
+        removed = []
+        last = first
+        repaired = False
+        tg = DB.TransactionGroup(b.doc, 'RFD repair')
+        tg.Start()
+        try:
+            for step in range(max_steps):
+                bad = _switch_all(b)
+                if bad is None:
+                    repaired = True
                     break
-            if found is None:
-                notes.append('type "%s" cannot be switched to: %s' % (tname, err))
-                b.flex['types_refused'].append('%s: %s' % (tname, err))
-                break
-            cands = [(True, False, found)]
-        # locks rebuilt from sketch lines first, then other unlabelled locks, labelled dimensions last
-        cands.sort(key=lambda t: (t[0], bool(t[1])))     # t[1] is False or the label name
-        _, labelled, cid = cands[0]
-        res, e2 = txn.run(b.doc, 'RFD remove lock', lambda cid=cid: b.doc.Delete(ElementId(cid)))
-        created = [c for c in created if c[0] != cid]
-        if e2:
-            b.flex['remove_failed'].append('%d: %s' % (cid, e2))
-        elif labelled:
-            b.flex['driving_removed'].append('%s (it blocked type "%s")' % (labelled, tname))
+                last = bad
+                tname, failing, err = bad
+                alive = [c for c in reversed(created) if not c[1] and b.doc.GetElement(ElementId(c[0])) is not None]
+                named = [c for c in alive if c[0] in failing or bool(c[2] & failing)]
+                rest = [c for c in alive if c not in named]
+                chosen = None
+                for cand in named + rest:
+                    g2 = DB.TransactionGroup(b.doc, 'RFD lock trial')
+                    g2.Start()
+                    try:
+                        ok, why = _delete_checked(b, cand[0], protected, 'RFD trial')
+                        good = ok and _switch_one(b, tname) is None
+                    finally:
+                        g2.RollBack()
+                    if good:
+                        chosen = cand
+                        break
+                if chosen is None:
+                    # no single lock frees this type: remove the newest plain lock Revit named and go on.
+                    # Nothing is kept unless every type switches at the end.
+                    for cand in named:
+                        g2 = DB.TransactionGroup(b.doc, 'RFD lock trial')
+                        g2.Start()
+                        try:
+                            ok, why = _delete_checked(b, cand[0], protected, 'RFD trial')
+                        finally:
+                            g2.RollBack()
+                        if ok:
+                            chosen = cand
+                            break
+                if chosen is None:
+                    break
+                ok, why = _delete_checked(b, chosen[0], protected, 'RFD remove lock')
+                if not ok:
+                    b.flex['remove_failed'].append('%d: %s' % (chosen[0], why))
+                    break
+                removed.append((chosen[0], tname))
+                created = [c for c in created if c[0] != chosen[0]]
+            else:
+                repaired = _switch_all(b) is None
+        finally:
+            if repaired:
+                tg.Assimilate()
+            else:
+                tg.RollBack()
+        if repaired:
+            b.flex['locks_removed'] = len(removed)
+            for cid, tname in removed:
+                notes.append('removed lock %d: it blocked type "%s"' % (cid, tname))
         else:
-            b.flex['locks_removed'] += 1
-        notes.append('removed %s %d: it blocked type "%s"' % ('labelled dimension' if labelled else 'lock', cid, tname))
+            b.flex['remove_failed'] = []
+            b.flex['types_refused'].append('%s: %s' % (last[0], last[2]))
+            notes.append('type "%s" cannot be switched to: %s (no lock was removed: no safe repair was found)' % (last[0], last[2]))
     if start is not None:
         res, e3 = txn.run(b.doc, 'RFD restore type', lambda: setattr(b.fm, 'CurrentType', start) or True)
         if e3:

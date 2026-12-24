@@ -239,6 +239,8 @@ class Builder(object):
             except Exception:
                 pass
         plist = []
+        self.param_by_src = {}
+        self.src_param_names = set(pd['name'] for pd in self.D['parameters'])
         for pd in self.D['parameters']:
             fp = existing.get(pd['name'])
             if pd['builtin']:
@@ -270,6 +272,7 @@ class Builder(object):
                 if pd['formula']:
                     self.formulas.append((fp, pd['formula']))
                 plist.append((fp, pd))
+                self.param_by_src[pd['name']] = fp
                 continue
             if fp is not None and pd['builtin'] and fp.IsInstance != pd['instance']:
                 try:
@@ -294,6 +297,7 @@ class Builder(object):
             if pd['formula']:
                 self.formulas.append((fp, pd['formula']))
             plist.append((fp, pd))
+            self.param_by_src[pd['name']] = fp
         for i in range(len(self.D['types'])):
             src = self.D['types'][i]
             fm.CurrentType = have[tnames[i]]
@@ -309,13 +313,52 @@ class Builder(object):
             fm.CurrentType = have[tnames[self.D['types'].index(cur)]]
         self.type_map = have
 
+    def param(self, name):
+        """The rebuilt parameter that stands for the original's parameter `name`. A parameter that had to be
+        renamed here ("Voltage" -> "Voltage (family)") is found by its original name; a built-in of the older
+        template that only shares the name is never returned in its place."""
+        if name is None:
+            return None
+        if name in getattr(self, 'src_param_names', ()):
+            return self.param_by_src.get(name)
+        return self.fm.get_Parameter(name)
+
+    def _formula_for_here(self, f):
+        """Rewrite parameter names in a formula to the names used in the rebuilt family. Names are matched
+        longest first and only as whole names, so "Voltage" inside "Voltage Drop" is left alone."""
+        ren = self.report.get('param_rename') or {}
+        if not ren:
+            return f, []
+        names = sorted(self.src_param_names, key=lambda n: -len(n))
+        out = []; used = []
+        i = 0
+        wordch = lambda ch: ch.isalnum() or ch == '_'
+        while i < len(f):
+            hit = None
+            if i == 0 or not wordch(f[i - 1]):
+                for n in names:
+                    if f.startswith(n, i) and (i + len(n) == len(f) or not wordch(f[i + len(n)])):
+                        hit = n
+                        break
+            if hit is None:
+                out.append(f[i]); i += 1
+                continue
+            new = ren.get(hit, hit)
+            if hit in ren:
+                used.append(hit)
+                bracketed = out and out[-1] == '[' and f[i + len(hit):i + len(hit) + 1] == ']'
+                if not bracketed and not all(wordch(ch) or ch == ' ' for ch in new):
+                    new = '[%s]' % new
+            out.append(new); i += len(hit)
+        return ''.join(out), used
+
     def set_formulas(self):
         from . import txn
-        ren = self.report.get('param_rename') or {}
-        for fp, f in self.formulas:
-            for a, bname in ren.items():
-                if a in f:
-                    self.warn('formula of %s mentions "%s", which is "%s" here: check it' % (fp.Definition.Name, a, bname))
+        for fp, f0 in self.formulas:
+            f, used = self._formula_for_here(f0)
+            for a in used:
+                self.report['limits'].append('formula of "%s" uses "%s", named "%s" here'
+                                             % (fp.Definition.Name, a, self.report['param_rename'][a]))
             def fn(fp=fp, f=f):
                 self.fm.SetFormula(fp, f)
                 return True
@@ -566,7 +609,7 @@ class Builder(object):
 
     def associate(self, el, assoc):
         for a in assoc:
-            fp = self.fm.get_Parameter(a['family_param'])
+            fp = self.param(a['family_param'])
             ep = None
             if a.get('bip') and a['bip'] != 'INVALID':
                 try:
@@ -604,7 +647,7 @@ class Builder(object):
         for pd in self.D['parameters']:
             f = (pd.get('formula') or '').replace(' ', '').lower()
             if f in (want, alt) and bool(pd.get('instance')) == fp.IsInstance:
-                target = self.fm.get_Parameter(pd['name'])
+                target = self.param(pd['name'])
                 if target is not None:
                     break
         if target is None:
@@ -798,6 +841,8 @@ class Builder(object):
 
     def build_combinations(self):
         """Join Geometry / Cut Geometry: without this a void is rebuilt but cuts nothing."""
+        if self.D.get('combinations') is not None:
+            self.report['combo_expected'] = []
         for cb in self.D.get('combinations') or []:
             st = DB.SubTransaction(self.doc); st.Start()
             try:
@@ -817,7 +862,10 @@ class Builder(object):
                 self.doc.Regenerate()
                 st.Commit()
                 self.report['combos_ok'] += 1
-                self.report['combo_split'] = self.report.get('combo_split', 0) + split
+                ids = []
+                for k in range(arr.Size):
+                    ids.append(eid(arr.get_Item(k).Id))
+                self.report.setdefault('combo_expected', []).append({'ids': sorted(ids), 'base': len(cb['members'])})
             except Exception as ex:
                 if st.HasStarted() and not st.HasEnded():
                     st.RollBack()

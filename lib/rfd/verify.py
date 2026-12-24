@@ -6,7 +6,7 @@ from .common import ensure_db_names as _edn
 _edn(globals(), __file__)
 
 MAX_TYPES = 25
-VOL_REL, VOL_ABS = 0.01, 1e-3      # 1 % or 0.001 ft3
+VOL_REL, VOL_ABS = 0.002, 1e-5    # 0.2 %, or 0.00001 ft3 for very small families (the floor must not hide a missing cut)
 BOX_REL, BOX_ABS = 0.005, 0.005    # 0.5 % or 0.005 ft (about 1.5 mm)
 PAR_REL, PAR_ABS = 0.001, 1e-6
 
@@ -36,6 +36,7 @@ def measure(doc):
     vol = 0.0
     bmin = bmax = None
     count = 0
+    geom_unread = 0
     for e in FilteredElementCollector(doc).WhereElementIsNotElementType().ToElements():
         if isinstance(e, GenericForm):
             # an undeletable form is the stand-in host block of a face-based template (never loaded into projects)
@@ -49,6 +50,7 @@ def measure(doc):
         try:
             _solids(e.get_Geometry(opt), sol)
         except Exception:
+            geom_unread += 1
             continue
         if not sol:
             continue
@@ -73,11 +75,12 @@ def measure(doc):
     conns = []
     for ce in FilteredElementCollector(doc).OfClass(ConnectorElement):
         c = {'domain': str(ce.Domain)}
+        # a size that cannot be read is recorded as unread; whether it applies depends on the shape (see compare)
         for nm in ('Radius', 'Width', 'Height'):
             try:
                 c[nm.lower()] = round(getattr(ce, nm), 6)
             except Exception:
-                pass
+                c.setdefault('unread', []).append(nm.lower())
         try:
             o = ce.Origin
             c['origin'] = [round(o.X, 4), round(o.Y, 4), round(o.Z, 4)]
@@ -87,6 +90,11 @@ def measure(doc):
         try:
             z = ce.CoordinateSystem.BasisZ
             c['normal'] = [round(z.X, 4), round(z.Y, 4), round(z.Z, 4)]
+        except Exception:
+            pass
+        try:
+            x = ce.CoordinateSystem.BasisX     # roll about the connector axis (matters for a non-round profile)
+            c['xdir'] = [round(x.X, 4), round(x.Y, 4), round(x.Z, 4)]
         except Exception:
             pass
         try:
@@ -119,6 +127,7 @@ def measure(doc):
     nested.sort(key=lambda n: (n.get('family', ''), n.get('origin', [0, 0, 0])))
     params = {}
     texts = {}
+    unread_params = []
     fm = doc.FamilyManager
     ft = fm.CurrentType
     if ft is not None:
@@ -136,9 +145,12 @@ def measure(doc):
                 if v is not None:
                     params[p.Definition.Name] = v
             except Exception:
-                pass
+                try:
+                    unread_params.append(p.Definition.Name)
+                except Exception:
+                    unread_params.append('?')
     return {'volume': round(vol, 6), 'solids': count, 'bbox': [bmin, bmax], 'connectors': conns, 'nested': nested,
-            'params': params, 'texts': texts}
+            'params': params, 'texts': texts, 'unread_params': unread_params, 'geom_unread': geom_unread}
 
 
 def param_facts(doc):
@@ -203,13 +215,23 @@ def fingerprint(doc, strict=False):
     except Exception:
         facts = None
     combos = []
+    combo_sets = []
     try:
         for gc in FilteredElementCollector(doc).OfClass(GeomCombination):
             combos.append(gc.AllMembers.Size)
+            ids = []
+            for m in gc.AllMembers:
+                try:
+                    ids.append(int(m.Id.Value))
+                except Exception:
+                    ids.append(int(m.Id.IntegerValue))
+            combo_sets.append(sorted(ids))
         combos.sort()
+        combo_sets.sort()
     except Exception:
         combos = None
-    return {'types': res, 'types_total': len(types), 'param_facts': facts, 'combos': combos, 'schema': 2}
+        combo_sets = None
+    return {'types': res, 'types_total': len(types), 'param_facts': facts, 'combos': combos, 'combo_sets': combo_sets, 'schema': 2}
 
 
 def _close(a, b, rel, ab):
@@ -278,7 +300,7 @@ A_REVIEW = 'Open the rebuilt family and check this item by eye before using it.'
 A_EXPORT = 'Export the family again with the current version of the add-in, then rebuild.'
 
 
-def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None, prename=None, combo_split=0):
+def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None, prename=None, combo_expected=None):
     """Compare the measured source family with the rebuilt one, type by type.
     Returns (checked_types, checked_connectors). Problems go to `issues`, anything that could not be
     compared goes to `not_checked` - it is never counted as passed."""
@@ -290,17 +312,31 @@ def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None, 
     if 'combos' in ref:
         if ref['combos'] is None or new.get('combos') is None:
             not_checked.append('Joined and cut geometry could not be read.')
-        elif ref['combos'] != new['combos']:
-            # a profile with separate loops is rebuilt as one form per loop, so a group can hold more members
-            rc, nc_ = ref['combos'], new['combos']
-            split_ok = (combo_split and len(rc) == len(nc_) and sum(nc_) - sum(rc) == combo_split
-                        and all(nc_[k] >= rc[k] for k in range(len(rc))))
-            if split_ok:
-                _issue(issues, 'WARNING', 'Join / cut geometry: %d form(s) with separate profile loops were rebuilt as one '
-                       'form per loop, inside the same groups.' % combo_split, A_REVIEW)
+        elif combo_expected is not None:
+            # combo_expected: one entry per group of the original, {'ids': rebuilt member ids, 'base': members in
+            # the original}. The rebuilt family must hold exactly these groups: which void cuts which solid.
+            want = sorted(sorted(g['ids']) for g in combo_expected)
+            base = sorted(g['base'] for g in combo_expected)
+            got = new.get('combo_sets')
+            if base != ref['combos']:
+                not_checked.append('Joined and cut geometry: the package lists groups of %s members, the measured original '
+                                   'has %s. ' % (base, ref['combos']) + A_EXPORT)
+            elif got is None:
+                not_checked.append('Joined and cut geometry: group members could not be read after the rebuild.')
+            elif got != want:
+                _issue(issues, 'FAIL', 'Join / cut geometry differs: %d of %d group(s) of the original are not rebuilt with the '
+                       'same members. A void may be cutting the wrong solid, or not cutting.'
+                       % (len([g for g in want if g not in got]), len(want)), A_GEOM)
             else:
-                _issue(issues, 'FAIL', 'Join / cut geometry differs: group sizes in the original are %s, in the rebuilt family %s. '
-                       'A void may not be cutting.' % (rc, nc_), A_GEOM)
+                extra = sum(len(g['ids']) - g['base'] for g in combo_expected)
+                if extra:
+                    _issue(issues, 'WARNING', 'Join / cut geometry: forms with separate profile loops were rebuilt as one form '
+                           'per loop (%d more member(s)), each inside its original group.' % extra, A_REVIEW)
+        elif ref['combos'] != new['combos']:
+            _issue(issues, 'FAIL', 'Join / cut geometry differs: group sizes in the original are %s, in the rebuilt family %s. '
+                   'A void may not be cutting.' % (ref['combos'], new['combos']), A_GEOM)
+        elif ref['combos']:
+            not_checked.append('Joined and cut geometry: group sizes match, but which solid each void cuts was not recorded.')
     elif not old_schema_of(ref):
         not_checked.append('Joined and cut geometry: not recorded in this package. ' + A_EXPORT)
     names_new = list(nt.keys())
@@ -347,6 +383,13 @@ def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None, 
             _issue(issues, 'FAIL', 'Type "%s": geometry is missing.' % shown, A_GEOM)
         elif not rs and r['volume'] == 0:
             not_checked.append('Type "%s": no solid geometry to compare (the family may be 2D or symbolic only).' % shown)
+        elif not rs:
+            not_checked.append('Type "%s": overall size could not be read, so shape and position are unverified.' % shown)
+        if r.get('geom_unread') or n.get('geom_unread'):
+            not_checked.append('Type "%s": the geometry of %d element(s) could not be read (original %d, rebuilt %d).'
+                               % (shown, (r.get('geom_unread') or 0) + (n.get('geom_unread') or 0), r.get('geom_unread') or 0, n.get('geom_unread') or 0))
+        for q in r.get('unread_params') or []:
+            not_checked.append('Type "%s": value of "%s" could not be read from the original.' % (shown, q))
         # ---- connectors
         rc, nc = r.get('connectors') or [], n.get('connectors') or []
         if len(rc) != len(nc):
@@ -357,9 +400,24 @@ def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None, 
                 bad = False
                 if a.get('domain') != b.get('domain'):
                     _issue(issues, 'FAIL', 'Type "%s": %s changed kind (%s -> %s).' % (shown, at, a.get('domain'), b.get('domain')), A_CONN); bad = True
+                # sizes: the ones the shape needs must be readable and positive on both sides
+                need = {'Round': ('radius',), 'Rectangular': ('width', 'height'), 'Oval': ('width', 'height')}.get(a.get('shape'), ())
                 for k in ('radius', 'width', 'height'):
-                    if a.get(k) and a[k] > 0 and (k not in b or not _close(a[k], b[k], PAR_REL, 1e-4)):
-                        _issue(issues, 'FAIL', 'Type "%s": %s %s changed from %.4f to %s ft.' % (shown, at, k, a[k], b.get(k)), A_CONN); bad = True
+                    av, bv = a.get(k), b.get(k)
+                    a_ok = av is not None and av > 0
+                    b_ok = bv is not None and bv > 0
+                    if a_ok and b_ok:
+                        if not _close(av, bv, PAR_REL, 1e-4):
+                            _issue(issues, 'FAIL', 'Type "%s": %s %s changed from %.4f to %.4f ft.' % (shown, at, k, av, bv), A_CONN); bad = True
+                    elif k in need or a_ok or b_ok:
+                        side = 'the original' if not a_ok else 'the rebuilt family'
+                        not_checked.append('Type "%s": %s %s could not be read from %s.' % (shown, at, k, side)); bad = True
+                if a.get('shape') in ('Rectangular', 'Oval'):
+                    if 'xdir' not in a or 'xdir' not in b:
+                        not_checked.append('Type "%s": %s rotation about its axis could not be compared (%s).'
+                                           % (shown, at, 'not recorded in this package' if 'xdir' not in a else 'unreadable after the rebuild')); bad = True
+                    elif abs(sum(a['xdir'][i] * b['xdir'][i] for i in range(3))) < 0.999:
+                        _issue(issues, 'FAIL', 'Type "%s": %s is rotated about its axis (width and height are swapped or turned).' % (shown, at), A_CONN); bad = True
                 if 'origin' not in a:
                     not_checked.append('Type "%s": a connector position could not be read from the original.' % shown); bad = True
                 elif 'origin' not in b:
@@ -411,18 +469,21 @@ def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None, 
         nfacts = new.get('param_facts')
         for p0, v in r.get('params', {}).items():
             p = prename.get(p0, p0)
+            if p in (n.get('unread_params') or []):
+                not_checked.append('Type "%s": value of "%s" could not be read after the rebuild.' % (shown, p))
+                continue
             if p not in n.get('params', {}):
                 if nfacts is None:
                     not_checked.append('Type "%s": value of "%s" could not be read after the rebuild.' % (shown, p))
                 elif p in nfacts:
                     # the parameter exists but has no value in this type (a missing parameter is reported below)
-                    sev = 'FAIL' if p in driving else 'WARNING'
+                    sev = 'FAIL' if (p0 in driving or p in driving) else 'WARNING'
                     _issue(issues, sev, 'Type "%s": parameter "%s" has no value, the original is %s.' % (shown, p, round(v, 5)),
                            A_PARAM if sev == 'FAIL' else A_REVIEW)
                 continue
             w = n['params'][p]
             if not _close(float(v), float(w), PAR_REL, PAR_ABS):
-                sev = 'FAIL' if p in driving else 'WARNING'
+                sev = 'FAIL' if (p0 in driving or p in driving) else 'WARNING'
                 _issue(issues, sev, 'Type "%s": parameter "%s" is %s, the original is %s%s.'
                        % (shown, p, round(w, 5), round(v, 5), ' (this parameter drives geometry)' if sev == 'FAIL' else ''),
                        A_PARAM if sev == 'FAIL' else A_REVIEW)
@@ -497,7 +558,7 @@ def verdict(report, ref, new, rename=None, note=None):
         nc.append('The rebuilt family could not be measured.')
     else:
         checked, conn_checked = compare(ref, new, rename, report.get('driving_params'), issues, nc, report.get('param_rename'),
-                                         combo_split=report.get('combo_split', 0))
+                                         combo_expected=report.get('combo_expected'))
     # ---- losses recorded while rebuilding (these do not depend on the measurements)
     for m in report.get('forms_fail', []):
         _issue(issues, 'FAIL', 'A solid or void was not rebuilt: %s' % m, A_GEOM)
@@ -528,6 +589,18 @@ def verdict(report, ref, new, rename=None, note=None):
     fx = report.get('flex') or {}
     for m in c.get('driving_lost', []):
         _issue(issues, 'FAIL', 'Driving dimension not rebuilt: %s' % m, A_DRIVE)
+    for m in c.get('host_unverified', []):
+        nc.append('Constraint to the host face of the template could not be rebuilt or confirmed: %s' % m)
+    for m in c.get('planes_failed', []):
+        _issue(issues, 'FAIL', 'Reference plane not rebuilt: %s' % m, A_DRIVE)
+    for m in c.get('auto_failed', []):
+        nc.append('Automatic sketch dimensions were not all restored (%s), so how free ends follow the parameters is unverified.' % m)
+    if c.get('lost_on_join'):
+        nc.append('%d rebuilt constraint(s) disappeared when solids were joined or cut, and which ones is not known.' % c['lost_on_join'])
+    if c.get('auto_skipped'):
+        _issue(issues, 'WARNING', '%d automatic sketch dimension(s) of the original could not be restored. A free end of a '
+               'line may follow a different reference.' % c['auto_skipped'],
+               'Flex the family (change each driving parameter) and check that the shape follows.')
     for m in c.get('eq_lost', []):
         _issue(issues, 'FAIL', 'Centring constraint not rebuilt: %s' % m,
                'The shape will grow to one side instead of staying centred. Add the EQ dimension again in the family editor.')
@@ -559,6 +632,12 @@ def verdict(report, ref, new, rename=None, note=None):
         nc.append('Constraints were not rebuilt or not recorded, so locks and labels are unverified.')
     types_expected = exp.get('types', len((ref or {}).get('types') or {}))
     conn_expected = exp.get('connectors', report.get('connectors_total', 0)) * max(types_expected, 1)
+    # coverage: every expected type and every connector in every type must have been verified
+    if ref and ref.get('types') and new is not None:
+        if checked < types_expected:
+            nc.append('Types verified: %d of %d.' % (checked, types_expected))
+        if conn_checked < conn_expected:
+            nc.append('Connector checks verified: %d of %d (connectors x types).' % (conn_checked, conn_expected))
     fails = [i['what'] for i in issues if i['severity'] == 'FAIL']
     warns = [i['what'] for i in issues if i['severity'] == 'WARNING']
     if fails:
