@@ -99,3 +99,18 @@ Result (same hand-typed join/cut groups; real re-export from Revit 2026 still ne
 
 Open: 6 locks in OS2 MCP end on an element kind the exporter does not classify yet (WARNING).
 Offline logic tests: 76 of 76.
+
+## Run on a real export - 24 Dec 2026 (export Revit 2026.4, rebuild Revit 2024.3, in memory)
+
+All four families exported with the final exporter and rebuilt. No hand-typed data.
+
+| Family | Result | Types | Connectors | Join/cut groups |
+|---|---|---|---|---|
+| OS2 Controller | WARNING | 3 of 3 | 3 of 3 | 3 of 3 |
+| OS2 30,60,90A PSU | WARNING | 4 of 4 | 8 of 8 | 1 of 1 |
+| OS2 MCP | WARNING | 3 of 3 | 3 of 3 | 1 of 1 |
+| Standard AT12 | WARNING | 1 of 1 | none | 17 of 17 |
+
+Checker fix: a form split into one form per profile loop made a join/cut group larger and gave a false FAIL on
+AT12. The split count is now recorded and only that exact difference is accepted (WARNING).
+Offline logic tests: 79 of 79.

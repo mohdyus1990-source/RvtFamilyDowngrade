@@ -803,17 +803,21 @@ class Builder(object):
             try:
                 arr = CombinableElementArray()
                 n = 0
+                split = 0
                 for i in cb['members']:
                     els = [self.form_map.get(i)] + list(self.extra_forms.get(i, []))
+                    split += len(els) - 1
                     for el in els:
                         if el is not None:
                             arr.Append(el); n += 1
+                n -= split
                 if n < len(cb['members']) or n < 2:
                     raise Exception('%d of %d members were rebuilt' % (n, len(cb['members'])))
                 self.doc.CombineElements(arr)
                 self.doc.Regenerate()
                 st.Commit()
                 self.report['combos_ok'] += 1
+                self.report['combo_split'] = self.report.get('combo_split', 0) + split
             except Exception as ex:
                 if st.HasStarted() and not st.HasEnded():
                     st.RollBack()

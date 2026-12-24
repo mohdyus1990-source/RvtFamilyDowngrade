@@ -278,7 +278,7 @@ A_REVIEW = 'Open the rebuilt family and check this item by eye before using it.'
 A_EXPORT = 'Export the family again with the current version of the add-in, then rebuild.'
 
 
-def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None, prename=None):
+def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None, prename=None, combo_split=0):
     """Compare the measured source family with the rebuilt one, type by type.
     Returns (checked_types, checked_connectors). Problems go to `issues`, anything that could not be
     compared goes to `not_checked` - it is never counted as passed."""
@@ -291,8 +291,16 @@ def compare(ref, new, rename=None, driving=None, issues=None, not_checked=None, 
         if ref['combos'] is None or new.get('combos') is None:
             not_checked.append('Joined and cut geometry could not be read.')
         elif ref['combos'] != new['combos']:
-            _issue(issues, 'FAIL', 'Join / cut geometry differs: the original has %d group(s) of joined or void-cut solids, '
-                   'the rebuilt family has %d. A void may not be cutting.' % (len(ref['combos']), len(new['combos'])), A_GEOM)
+            # a profile with separate loops is rebuilt as one form per loop, so a group can hold more members
+            rc, nc_ = ref['combos'], new['combos']
+            split_ok = (combo_split and len(rc) == len(nc_) and sum(nc_) - sum(rc) == combo_split
+                        and all(nc_[k] >= rc[k] for k in range(len(rc))))
+            if split_ok:
+                _issue(issues, 'WARNING', 'Join / cut geometry: %d form(s) with separate profile loops were rebuilt as one '
+                       'form per loop, inside the same groups.' % combo_split, A_REVIEW)
+            else:
+                _issue(issues, 'FAIL', 'Join / cut geometry differs: group sizes in the original are %s, in the rebuilt family %s. '
+                       'A void may not be cutting.' % (rc, nc_), A_GEOM)
     elif not old_schema_of(ref):
         not_checked.append('Joined and cut geometry: not recorded in this package. ' + A_EXPORT)
     names_new = list(nt.keys())
@@ -488,7 +496,8 @@ def verdict(report, ref, new, rename=None, note=None):
     elif not new or not new.get('types'):
         nc.append('The rebuilt family could not be measured.')
     else:
-        checked, conn_checked = compare(ref, new, rename, report.get('driving_params'), issues, nc, report.get('param_rename'))
+        checked, conn_checked = compare(ref, new, rename, report.get('driving_params'), issues, nc, report.get('param_rename'),
+                                         combo_split=report.get('combo_split', 0))
     # ---- losses recorded while rebuilding (these do not depend on the measurements)
     for m in report.get('forms_fail', []):
         _issue(issues, 'FAIL', 'A solid or void was not rebuilt: %s' % m, A_GEOM)

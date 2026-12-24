@@ -1,6 +1,6 @@
 # RvtFamilyDowngrade 0.2.2 - review request
 
-Date: 24 Dec 2026. Branch `v0.2.2`, head `c19c36f` plus this file. Baseline: `main` at `85bd1ea` (0.2.1).
+Date: 24 Dec 2026. Branch `v0.2.2`, head is the commit that carries this file. Baseline: `main` at `85bd1ea` (0.2.1).
 `main` is not changed. Nothing is released.
 
 ## What to decide
@@ -53,24 +53,27 @@ NOT CHECKED.
 
 ## Test evidence
 
-Offline: `python3 tests/test_verdict.py` gives 76 of 76.
+Offline: `python3 tests/test_verdict.py` gives 79 of 79.
 
-Live, Revit 2026.4 export and Revit 2024.3 rebuild, in memory, nothing saved (23 Dec):
+Live, 24 Dec: fresh export from Revit 2026.4 with the final exporter (real join/cut groups, nothing typed in by
+hand), rebuilt in Revit 2024.3, in memory, nothing saved.
 
-| Family | 0.2.1 | 0.2.2 | Types | Connectors | Locks removed by repair |
-|---|---|---|---|---|---|
-| OS2 Controller | WARN (wrongly) | WARNING | 3 of 3 | 3 of 3 | 0 |
-| OS2 30,60,90A PSU | WARN (wrongly) | WARNING | 4 of 4 | 8 of 8 | 0 |
-| OS2 MCP | FAIL | WARNING | 3 of 3 | 3 of 3 | 0 |
-| Standard AT12 | WARN (wrongly) | NOT CHECKED | 1 of 1 | none | 0 |
+| Family | 0.2.1 | 0.2.2 | Types | Connectors | Join/cut groups | Locks removed by repair |
+|---|---|---|---|---|---|---|
+| OS2 Controller | WARN (wrongly) | WARNING | 3 of 3 | 3 of 3 | 3 of 3 | 0 |
+| OS2 30,60,90A PSU | WARN (wrongly) | WARNING | 4 of 4 | 8 of 8 | 1 of 1 | 0 |
+| OS2 MCP | FAIL | WARNING | 3 of 3 | 3 of 3 | 1 of 1 | 0 |
+| Standard AT12 | WARN (wrongly) | WARNING | 1 of 1 | none | 17 of 17 | 0 |
 
-Fresh export from Revit 2026 with the final exporter (24 Dec): all four exported with no errors. Join/cut groups
-found: Controller 3, PSU 1, MCP 1, AT12 17 (plus 1 in its nested `bracket`).
+One checker fault found and fixed in this run: AT12 showed FAIL for join/cut although volume matched
+(0.024990 against 0.024991 ft3). A profile with separate loops is rebuilt as one form per loop, so a group had 13
+members against 11. The builder now records how many forms were split (`combo_split`) and the comparison accepts
+exactly that difference as WARNING. Any other difference in group sizes is still FAIL. Three offline cases added.
+The three OS2 families were run before this change; it only acts where a form is split.
 
 ## Limits of this evidence - please weigh these
 
-1. The live rebuild results above used packages where the join/cut groups for three families were typed in by
-   hand. The rebuild has not yet been run on the fresh 24 Dec export. AT12 has never had a real check.
+1. AT12 has one type and no connectors, so its check is thin: volume, size, parameters, nested, join/cut.
 2. Every rebuild test ran in memory. The save path through the Rebuild button (new folder, no overwrite, reopen
    and re-check) has not been run with 0.2.2.
 3. Four families, one manufacturer, all Electrical Equipment. No pipe or duct connectors were tested, so the
@@ -98,7 +101,8 @@ found: Controller 3, PSU 1, MCP 1, AT12 17 (plus 1 in its nested `bracket`).
    Should it be FAIL until checked in a project?
 6. **`flex_repair`.** It deletes locks until every type switches. Deletions are reported, and a removed driving
    dimension is FAIL, but a removed plain lock is only WARNING. Right severity?
-7. **Offline tests** cover the verdict logic only. No test covers `constraints.py` or `builder.py`; those were
+7. **`combo_split` allowance.** Is accepting a larger join/cut group when forms were split too lenient?
+8. **Offline tests** cover the verdict logic only. No test covers `constraints.py` or `builder.py`; those were
    only exercised live.
 
 ## How to check
@@ -110,5 +114,5 @@ found: Controller 3, PSU 1, MCP 1, AT12 17 (plus 1 in its nested `bracket`).
 
 ## My own rating
 
-Core rebuild and check: about 8 of 10. As a release: 6.5 of 10, because of limits 1, 2 and 7.
-I would not merge until the rebuild is re-run on the fresh export and one real save is done.
+Core rebuild and check: about 8 of 10. As a release: 7 of 10, because of limits 2, 3 and 7.
+I would not merge until one real save through the Rebuild button is done.

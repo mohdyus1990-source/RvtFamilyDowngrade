@@ -128,6 +128,9 @@ case('source without named type', 'PASS', ref=one('(default)'), new=one('Tank'),
 case('void not cutting (join/cut group missing)', 'FAIL', new=mod(lambda f: f.update(combos=[])))
 case('join/cut not recorded in package', 'NOT CHECKED', ref=mod(lambda f: f.pop('combos')))
 case('join/cut failed while rebuilding', 'FAIL', combos_fail=['join/cut of forms [1, 2]: x'])
+case('loop split inside a group, accounted for', 'WARNING', new=mod(lambda f: f.update(combos=[3])), combo_split=1)
+case('group larger with no split recorded', 'FAIL', new=mod(lambda f: f.update(combos=[3])))
+case('split recorded but sizes do not add up', 'FAIL', new=mod(lambda f: f.update(combos=[4])), combo_split=1)
 case('centring (EQ) constraint lost', 'FAIL', constraints={'eq_lost': ['equal (EQ) dimension: reference not found']})
 def ren(f):
     f['param_facts']['Weight (family)'] = f['param_facts'].pop('Weight')
