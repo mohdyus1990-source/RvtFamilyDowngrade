@@ -255,6 +255,16 @@ class _Exporter(object):
             self.warn.append('%d free-form / DirectShape / imported elements are not exported' % unsupported)
         data['forms'] = forms
         data['arrays'] = FilteredElementCollector(doc).OfClass(BaseArray).GetElementCount()
+        # an array whose number of members is driven by a parameter: the count cannot follow it after the rebuild
+        labels = []
+        for ar in FilteredElementCollector(doc).OfClass(BaseArray):
+            try:
+                lab = ar.Label
+                if lab is not None:
+                    labels.append(lab.Definition.Name)
+            except Exception:
+                labels.append(None)
+        data['array_labels'] = labels
 
     def curves(self, data):
         doc = self.doc

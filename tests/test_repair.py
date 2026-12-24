@@ -220,5 +220,26 @@ check('connector link: same parameter reused', reuse('Nominal Radius', 'Nominal 
 check('connector link: a different parameter is not reused', not reuse('Nominal Radius', 'NominalRadius * 2')
       and not reuse('Nominal Radius', 'nominal radius * 2') and not reuse('Nominal Radius', 'Nominal Radius 2 * 2'))
 check('connector link: divide form', reuse('Main Diameter', '[Main Diameter] / 2', '/ 2') and not reuse('Main Diameter', 'Main Diameter * 2', '/ 2'))
+# ---- formulas are set after the formulas they read
+class FP(object):
+    def __init__(self, n):
+        self.Id = n
+        self.Definition = type('D', (object,), {'Name': n})
+bb2 = Builder.__new__(Builder)
+names = ['Hub Radius', 'Hub Diameter', 'Nominal Diameter', 'Nominal Radius', 'Tick Size', 'Flange Outside Diameter']
+bb2.src_param_names = set(names)
+fps = dict((n, FP(n)) for n in names)
+bb2.param_by_src = fps
+bb2.formulas = [(fps['Hub Radius'], 'Hub Diameter / 2'), (fps['Tick Size'], 'Flange Outside Diameter * 0.4'),
+                (fps['Hub Diameter'], 'size_lookup(Table, "HDia", 1.08 * Nominal Diameter, Nominal Diameter)'),
+                (fps['Flange Outside Diameter'], 'size_lookup(Table, "FOD", 1.24 * Nominal Diameter, Nominal Diameter)'),
+                (fps['Nominal Diameter'], 'Nominal Radius * 2')]
+order = [fp.Id for fp, f in bb2.formulas_in_order()]
+pos = dict((n, i) for i, n in enumerate(order))
+check('formulas: a formula is set after the formulas it reads', len(order) == 5 and pos['Nominal Diameter'] < pos['Hub Diameter'] < pos['Hub Radius']
+      and pos['Nominal Diameter'] < pos['Flange Outside Diameter'] < pos['Tick Size'])
+bb2.formulas = [(fps['Hub Radius'], 'Hub Diameter / 2'), (fps['Hub Diameter'], 'Hub Radius * 2')]
+check('formulas: a cycle does not hang', len(bb2.formulas_in_order()) == 2)
+check('formulas: a name inside quotes is not a dependency', bb2.formula_refs('if(Tick Size > 1, "Hub Radius", "x")') == set(['Tick Size']))
 print('\n%d wrong' % bad)
 sys.exit(1 if bad else 0)

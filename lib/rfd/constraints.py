@@ -304,48 +304,93 @@ def _same_curve(a, c, tol=1e-5):
             (p0.DistanceTo(q1) < tol and p1.DistanceTo(q0) < tol))
 
 
-def _sketch_curve(b, r):
-    """The rebuilt profile curve that matches an exported sketch reference, or None."""
-    el = (b.form_map or {}).get(r.get('form'))
-    c = r.get('curve') or {}
-    if el is None or 'p0' not in c:
-        return None
-    try:
-        sk = getattr(el, r.get('sketch_attr') or 'Sketch')
-        ids = sk.GetAllElements()
-    except Exception:
-        return None
-    for i in ids:
-        e = b.doc.GetElement(i)
+def _curve_matches(c, g):
+    """Is the rebuilt curve g the exported curve c?"""
+    if c.get('type') == 'Arc':
+        if not isinstance(g, Arc):
+            return False
+        if 'p0' in c:
+            return _same_curve(c, g) and 'pm' in c and g.Evaluate(0.5, True).DistanceTo(X(c['pm'])) < 1e-5
+        # a full circle: same centre, radius and plane. Revit stores a rebuilt profile circle as two half
+        # arcs, so a half arc of that circle matches too.
         try:
-            g = e.GeometryCurve
+            return (abs(g.Radius - c['radius']) < 1e-5 and g.Center.DistanceTo(X(c['center'])) < 1e-5
+                    and abs(abs(g.Normal.DotProduct(X(c['normal']).Normalize())) - 1) < 1e-5)
         except Exception:
-            continue
-        if g is None or not _same_curve(c, g):
-            continue
-        if c.get('type') == 'Arc':
-            if not isinstance(g, Arc) or 'pm' not in c or g.Evaluate(0.5, True).DistanceTo(X(c['pm'])) > 1e-5:
+            return False
+    if c.get('type') == 'Line':
+        return isinstance(g, Line) and 'p0' in c and _same_curve(c, g)
+    return False
+
+
+def _sketch_curve(b, r):
+    found = _sketch_curves(b, r, first=True)
+    return found[0] if found else None
+
+
+def _sketch_curves(b, r, first=False):
+    """The rebuilt curves that match an exported curve reference (a circle can be two half arcs). With a form recorded, its
+    sketches are searched. Without one (a model line, or the picked path of a sweep) every path sketch and
+    every free line is searched: a picked path is rebuilt as the sweep's own path sketch."""
+    c = r.get('curve') or {}
+    out = []
+    if c.get('type') not in ('Line', 'Arc'):
+        return out
+    pools = []
+    el = (b.form_map or {}).get(r.get('form'))
+    if el is not None:
+        pools.append((el, [r.get('sketch_attr') or 'Sketch']))
+    elif r.get('form') is None:
+        for f in (b.form_map or {}).values():
+            pools.append((f, ['PathSketch']))
+    for el, attrs in pools:
+        for attr in attrs:
+            try:
+                sk = getattr(el, attr)
+                ids = sk.GetAllElements() if sk is not None else []
+            except Exception:
                 continue
-        elif not isinstance(g, Line):
-            continue
-        return e
-    return None
+            for i in ids:
+                e = b.doc.GetElement(i)
+                try:
+                    g = e.GeometryCurve
+                except Exception:
+                    continue
+                if g is not None and _curve_matches(c, g):
+                    out.append(e)
+                    if first:
+                        return out
+    if r.get('form') is None and not out:
+        for e in (getattr(b, 'free_map', None) or {}).values():
+            try:
+                g = e.GeometryCurve
+            except Exception:
+                continue
+            if g is not None and _curve_matches(c, g):
+                out.append(e)
+                if first:
+                    return out
+    return out
 
 
 def _direct_sketch(b, dim, rep, is_eq):
     """Rebuild a lock or dimension on a profile curve with a reference to the curve itself, as in the
     original. Returns True when it was made."""
-    if dim['class'] not in ('Dimension', 'LinearDimension'):
+    if dim['class'] not in ('Dimension', 'LinearDimension', 'RadialDimension'):
         return False
     refs = []
     for r in dim['refs']:
         if r.get('t') not in KINDS_OK and r.get('t') != 'sketch':
             return False
         refs.append(resolve(b, r))
-    if None in refs or len(refs) < 2:
+    if None in refs:
         return False
     fc = b.doc.FamilyCreate
     label = _label_param(b, dim['label']) if dim.get('label') else None
+    if dim['class'] == 'RadialDimension':
+        return _radial(b, dim, refs, label, rep)
+    if len(refs) < 2:
+        return False
     if dim.get('label') and label is None:
         return False
     align = dim['class'] == 'Dimension' and len(refs) == 2 and dim.get('locked') and not label
@@ -396,6 +441,59 @@ def _direct_sketch(b, dim, rep, is_eq):
             rep['sketch_direct'] = rep.get('sketch_direct', 0) + 1
             return True
     return False
+
+
+def _radial(b, dim, refs, label, rep):
+    """A radius dimension on a circle or arc of a profile (how a round profile is driven by a parameter).
+    A full circle is rebuilt by Revit as two half arcs: each half gets the dimension."""
+    if len(refs) != 1 or (dim.get('label') and label is None):
+        return False
+    r = dim['refs'][0]
+    arcs = _sketch_curves(b, r) if r.get('t') == 'sketch' else []
+    if not arcs:
+        return False
+    made = []
+    for mc in arcs:
+        try:
+            g = mc.GeometryCurve
+            if not isinstance(g, Arc):
+                return False
+            pt = g.Evaluate(0.5, True) if g.IsBound else g.Center + g.XDirection.Multiply(g.Radius)
+            nrm = g.Normal
+        except Exception:
+            return False
+        ok = False
+        for v in b.views():
+            if abs(abs(v.ViewDirection.DotProduct(nrm)) - 1) > 1e-6:
+                continue            # only a view that looks straight at the circle
+
+            def mk(v=v, mc=mc, pt=pt):
+                dm = b.doc.FamilyCreate.NewRadialDimension(v, mc.GeometryCurve.Reference, pt)
+                if label is not None:
+                    dm.FamilyLabel = label
+                elif dim.get('locked'):
+                    dm.IsLocked = True
+                return dm
+            res, err = _try(b, mk)
+            if res is not None:
+                made.append(res); ok = True
+                break
+        if not ok:
+            break
+    if len(made) != len(arcs):
+        # all or nothing: half a circle on a parameter is worse than none
+        ids = [m.Id for m in made]
+        if ids:
+            txn.run(b.doc, 'RFD constraint', lambda: [b.doc.Delete(i) for i in ids] and True)
+        return False
+    for res in made:
+        _record(b, res, label is not None, False)
+    rep['dims_ok'] += 1
+    if label is not None:
+        rep['labels_ok'] += 1
+    rep['sketch_ok'] = rep.get('sketch_ok', 0) + 1
+    rep['sketch_direct'] = rep.get('sketch_direct', 0) + 1
+    return True
 
 
 def _sketch_to_face(b, r):
@@ -524,18 +622,20 @@ def audit(b, rep):
 
 def _is_auto(dim):
     """An automatic sketch dimension of the original: Revit's own record of what each free end of a
-    reference line or profile curve is tied to. Positive evidence only: no view, read as unlocked (an
-    unreadable lock state does not qualify), no label, not EQ, and at least one end on a reference line or a
-    profile curve (two planes or levels alone are an ordinary dimension)."""
+    reference line is tied to. Positive evidence only: no view, read as unlocked (an
+    unreadable lock state does not qualify), no label, not EQ, and at least one end on a reference line
+    (two planes or levels alone are an ordinary dimension)."""
     if dim.get('label') or dim.get('locked') is not False or str(dim.get('equal')) == 'True' or dim.get('view') is not None:
         return False
     if dim.get('class') != 'LinearDimension' or len(dim.get('refs') or []) != 2:
         return False
+    # Only ends of reference lines. A stand-in dimension on a profile curve was tried and withdrawn: on a
+    # revolved profile it changed the size of the body.
     line_like = False
     for r in dim['refs']:
-        if r.get('t') not in ('refline', 'rp', 'level', 'sketch'):
+        if r.get('t') not in ('refline', 'rp', 'level'):
             return False
-        if r.get('t') in ('refline', 'sketch'):
+        if r.get('t') == 'refline':
             line_like = True
     return line_like
 
@@ -731,6 +831,11 @@ def rebuild(b, only=None):
             kinds = [r.get('t') for r in dim['refs']]
             rep.setdefault('sketch_ok', 0)
             rep['sketch_ok'] += 1
+        # a constraint between the members of an array: the array is rebuilt as fixed copies, so there is
+        # nothing to hold. It is counted here and reported with the array itself.
+        if b.D.get('arrays') and kinds and all(r.get('t') == 'other' and r.get('elem_class') == 'Group' for r in dim['refs']):
+            rep['array_dims_skipped'] = rep.get('array_dims_skipped', 0) + 1
+            continue
         bad = False
         for k in kinds:
             if k not in KINDS_OK:

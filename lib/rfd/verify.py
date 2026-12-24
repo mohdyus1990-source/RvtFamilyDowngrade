@@ -639,6 +639,11 @@ def verdict(report, ref, new, rename=None, note=None):
         _issue(issues, 'FAIL', 'Connector not rebuilt: %s' % m, A_CONN)
     if not report.get('connectors_fail') and report.get('connectors_ok', 0) < report.get('connectors_total', 0):
         _issue(issues, 'FAIL', 'Connectors rebuilt: %d of %d.' % (report['connectors_ok'], report['connectors_total']), A_CONN)
+    for m in report.get('arrays_driven', []):
+        _issue(issues, 'FAIL', 'An array whose number of members follows "%s" was rebuilt as fixed copies. The count will not '
+               'change with the parameter.' % m, 'Use this family only at its present size, or make the array again in the family editor.')
+    if report.get('arrays_unknown'):
+        nc.append('%d array(s) were rebuilt as fixed copies, and the package does not say whether a parameter drives them. ' % report['arrays_unknown'] + A_EXPORT)
     for m in report.get('params_fail', []):
         _issue(issues, 'FAIL', 'Parameter not created: %s' % m, A_PARAM)
     for m in report.get('assoc_fail', []):
@@ -658,6 +663,8 @@ def verdict(report, ref, new, rename=None, note=None):
         _issue(issues, 'FAIL', 'Reference plane not rebuilt: %s' % m, A_DRIVE)
     for m in c.get('auto_failed', []):
         nc.append('Automatic sketch dimensions were not all restored (%s), so how free ends follow the parameters is unverified.' % m)
+    if c.get('array_dims_skipped'):
+        _issue(issues, 'WARNING', '%d constraint(s) between the members of an array were not rebuilt (the array is fixed copies).' % c['array_dims_skipped'], A_REVIEW)
     if c.get('unregistered'):
         nc.append('%d rebuilt constraint(s) could not be registered, so their survival is unverified.' % c['unregistered'])
     if c.get('lost_on_join'):

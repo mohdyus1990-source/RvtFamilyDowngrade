@@ -164,6 +164,12 @@ def rebuild_package(app, pkg_dir, out_dir=None, save=True, progress=None):
                 b.report['limits'].append('made work-plane based so it can sit tilted in its parent')
             if fams[name].get('arrays'):
                 b.report['limits'].append('%d array(s) rebuilt as fixed geometry' % fams[name]['arrays'])
+                labs = D.get('array_labels')
+                if labs is None:
+                    b.report['arrays_unknown'] = fams[name]['arrays']
+                else:
+                    for lab in labs:
+                        b.report.setdefault('arrays_driven', []).append(lab or 'a parameter that could not be read')
             b.report['export_warnings'] = fams[name].get('warnings', [])
             refs[name] = D.get('fingerprint')
             renames[name] = getattr(b, 'type_rename', {})

@@ -206,6 +206,10 @@ case('9 package from a newer version', 'NOT CHECKED', ref=mod(lambda f: f.update
 case('9 driver unset in original, has a value after rebuild', 'FAIL', ref=mod(lambda f: f['types']['A']['params'].pop('Width')),
      new=mod(lambda f: f['types']['A']['params'].update(Width=99.0)))
 case('9 other value unset in original, has a value after rebuild', 'WARNING', ref=mod(lambda f: f['types']['A']['params'].pop('Weight')))
+# ---- arrays
+case('array driven by a parameter, rebuilt as fixed copies', 'FAIL', arrays_driven=['Array'], limits=['1 array(s) rebuilt as fixed geometry'])
+case('array, driver not recorded in the package', 'NOT CHECKED', arrays_unknown=1, limits=['1 array(s) rebuilt as fixed geometry'])
+case('array with a fixed count', 'WARNING', limits=['1 array(s) rebuilt as fixed geometry'], constraints={'array_dims_skipped': 3})
 def ren(f):
     f['param_facts']['Weight (family)'] = f['param_facts'].pop('Weight')
     for t in f['types'].values():

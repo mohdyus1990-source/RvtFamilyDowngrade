@@ -113,6 +113,7 @@ class Builder(object):
         self.form_map = {}
         self.form_data = {}
         self.extra_forms = {}
+        self.free_map = {}
         self.inst_map = {}
         self.formulas = []
         self.report = {'family': data.get('family_name'), 'template': template, 'forms_ok': 0, 'forms_total': len(data['forms']),
@@ -370,9 +371,60 @@ class Builder(object):
             out.append(new); i += len(hit)
         return ''.join(out), used
 
+    def formula_refs(self, f):
+        """Names of the original's parameters that a formula refers to (quoted text is skipped)."""
+        names = sorted(getattr(self, 'src_param_names', ()), key=lambda n: -len(n))
+        out = set()
+        i = 0
+        wordch = lambda ch: ch.isalnum() or ch == '_'
+        while i < len(f):
+            if f[i] == '"':
+                j = f.find('"', i + 1)
+                i = (len(f) if j < 0 else j + 1)
+                continue
+            hit = None
+            if i == 0 or not wordch(f[i - 1]):
+                for n in names:
+                    if f.startswith(n, i) and (i + len(n) == len(f) or not wordch(f[i + len(n)])):
+                        hit = n
+                        break
+            if hit is None:
+                i += 1
+            else:
+                out.add(hit); i += len(hit)
+        return out
+
+    def formulas_in_order(self):
+        """Formulas sorted so that a formula comes after the formulas it reads. Revit works a formula out when
+        it is set and does not go back to one set earlier, so "Radius = Diameter / 2" set before the formula
+        of Diameter stays at zero."""
+        src_of = {}
+        for nm, fp in getattr(self, 'param_by_src', {}).items():
+            try:
+                src_of[fp.Id] = nm
+            except Exception:
+                pass
+        items = []
+        for fp, f in self.formulas:
+            try:
+                nm = src_of.get(fp.Id) or fp.Definition.Name
+            except Exception:
+                nm = None
+            items.append((nm, fp, f, self.formula_refs(f)))
+        have = set(nm for nm, fp, f, refs in items)
+        done = set(); out = []
+        left = list(items)
+        while left:
+            ready = [t for t in left if not ((t[3] & have) - done - set([t[0]]))]
+            if not ready:
+                ready = left[:1]        # a cycle: keep the original order
+            for t in ready:
+                out.append((t[1], t[2])); done.add(t[0]); left.remove(t)
+        return out
+
     def set_formulas(self):
         from . import txn
-        for fp, f0 in self.formulas:
+        for fp, f0 in self.formulas_in_order():
             f, used = self._formula_for_here(f0)
             for a in used:
                 self.report['limits'].append('formula of "%s" uses "%s", named "%s" here'
@@ -592,6 +644,7 @@ class Builder(object):
                         pass
                 self.associate(el, fc['assoc'])
                 st.Commit()
+                self.free_map[fc['id']] = el
             except Exception as ex:
                 st.RollBack()
                 self.warn('line %s: %s' % (fc['id'], ex))

@@ -30,6 +30,10 @@
 - Constraints to the template's host block are rebuilt on the older template's host block.
 - Result window: verdict banner, counts, top items, and Open rebuilt family / View differences / Save report.
   Progress window with the stages. The family is opened only when asked. Plain message box if the window cannot load.
+- Formulas are set in dependency order, so lookup-table families get their values.
+- Locks on the ends of a sweep's picked path are rebuilt on the rebuilt path. Radius dimensions on round profiles.
+- Stand-in dimensions for automatic sketch dimensions are made on reference-line ends only.
+- An array driven by a parameter is reported as FAIL (it is rebuilt as fixed copies).
 
 ## 0.2.1 - in testing
 
