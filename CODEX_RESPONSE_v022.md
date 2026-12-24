@@ -65,3 +65,48 @@ brief was from an older run and is withdrawn.
    a link to a renamed parameter.
 5. Target versions other than 2024.3 are untested.
 6. Result window, synthetic fixture families with planted defects: not built.
+
+---
+
+# Response to the independent re-review of 24 Dec 2026 (second)
+
+The hold is accepted. All three blocking findings and the consistency gap were reproduced from the description
+and are fixed below. Each probe is now a regression test.
+
+| Finding | Fix | Regression |
+|---|---|---|
+| 1a Rebuilt read errors only seen while visiting source values | Both `unread_params` lists are reported on their own, for every type, before any value is compared. An unidentified name (`?`) is reported too | `tests/test_verdict.py`, cases prefixed `5` (empty source text, unidentified error, unset numeric) |
+| 1b Partial tessellation kept as a full box | An edge that cannot be read counts in `geom_unread`, so the type is NOT CHECKED | case `5 an edge of the geometry unreadable` |
+| 1c Earlier exports had no read-error fields | Fingerprint schema is now 3. A schema 2 package is NOT CHECKED with "export again"; an established defect in it is still FAIL | cases `5 package measured without read-error records`, `5 schema 2 with a real defect` |
+| 2a Retry discarded the ids it deleted | `_drop_autos` checks every id Revit returns; anything other than the automatic dimensions rolls the deletion back | `tests/test_repair.py`, two `retry:` cases, real helper |
+| 2b A label whose references threw was never registered | `_record` registers the id and driver status first; references are optional. If even the id cannot be read, the count is reported (NOT CHECKED) and the repair removes nothing | two `register:` cases |
+| 2c Cascade counted one removal | Every plain lock in the returned deletion set is counted | case `a plain lock that takes another plain lock with it` |
+| 2d No check of survivors | `audit` runs after the constraint rebuild and after the repair: a driver or EQ that no longer exists is FAIL, a plain lock is a counted loss | two `audit:` cases |
+| Tests substituted the deletion helper | `tests/test_repair.py` now runs the production `_delete_checked`, `_drop_autos`, `audit` and `_record` against a fake document | whole file |
+| 3a Quoted text rewritten in formulas | Text inside double quotes is copied unchanged | `formula:` cases, including `size_lookup` |
+| 3b Connector size fallback used the original name | The generated formula uses the rebuilt parameter's own name | not covered offline; needs a pipe family |
+| 4 Package groups not checked against the measured original | The builder records the source ids of each group; they must equal the measured `combo_sets` of the original, else FAIL. Without that record: NOT CHECKED | cases prefixed `6` |
+
+Also: `ensure_db_names` can no longer shadow a Python built-in.
+
+## Evidence
+
+Offline: `tests/test_verdict.py` 111 of 111, `tests/test_repair.py` 26 of 26.
+
+Live, schema 3 export from Revit 2026.4, rebuilt in Revit 2024.3, in memory, nothing saved:
+
+| Family | Result | Types | Connectors | Locks not rebuilt or lost |
+|---|---|---|---|---|
+| OS2 Controller | WARNING | 3 of 3 | 3 of 3 | 1 |
+| OS2 30,60,90A PSU | WARNING | 4 of 4 | 8 of 8 | 1 |
+| OS2 MCP | WARNING | 3 of 3 | 3 of 3 | 1 |
+| Standard AT12 | WARNING | 1 of 1 | none | 3 |
+
+AT12 went from 2 to 3: the new audit found one plain lock that was made and then deleted by Revit in a later
+step. It was unreported before.
+
+## Not closed by this round
+
+- 3b has no live fixture. No renamed parameter is linked to a connector in the test families.
+- Save through the button, twice, with reopen: not run. The result window's buttons: not clicked.
+- Per-driver flex test, project connection test, labelled-host fixture, other target versions: not done.
