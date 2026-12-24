@@ -33,21 +33,55 @@ def main():
         return
     results = []
     failed = []
+    hwnd = None
+    try:
+        hwnd = __revit__.MainWindowHandle
+    except Exception:
+        pass
     for pkg in pkgs:
+        prog = None
         try:
-            summary, _ = package.rebuild_package(app, pkg, save=True)
+            from rfd import window
+            prog = window.Progress(os.path.basename(pkg).replace('_RFD', ''), hwnd)
+        except Exception:
+            prog = None
+        try:
+            summary, _ = package.rebuild_package(app, pkg, save=True, progress=(prog.stage if prog else None))
             results.append(summary)
         except Exception as ex:
             failed.append('%s: %s' % (os.path.basename(pkg), str(ex).split('\n')[0]))
+        finally:
+            if prog:
+                prog.close()
     if len(results) == 1 and not failed:
-        master = results[0]['master']
-        if master and os.path.exists(master):
-            __revit__.OpenAndActivateDocument(master)
+        # The verdict is shown first. The rebuilt family is opened only when the user asks for it, and a
+        # failure to open it does not replace the verdict.
         from rfd import verify
-        lines = verify.summary_lines(results[0])
-        lines.append('')
-        lines.append('Full technical report: RFD_report.txt next to the rebuilt family.')
-        ui.alert(TITLE + ' - ' + results[0].get('result', 'NOT CHECKED'), '\n'.join(lines))
+        data = verify.summary_data(results[0])
+        action = None
+        shown = False
+        try:
+            from rfd import window
+            action = window.show_result(data, hwnd)
+            shown = True
+        except Exception:
+            shown = False
+        if not shown:
+            lines = verify.summary_lines(results[0])
+            lines.append('')
+            lines.append('Full technical report: RFD_report.txt next to the rebuilt family.')
+            ui.alert(TITLE + ' - ' + data['result'], '\n'.join(lines))
+            return
+        if action == 'open':
+            master = results[0].get('master')
+            try:
+                if master and os.path.exists(master):
+                    __revit__.OpenAndActivateDocument(master)
+                else:
+                    ui.alert(TITLE, 'The rebuilt family was not found:\n%s' % master)
+            except Exception as ex:
+                ui.alert(TITLE, 'The rebuilt family could not be opened (%s).\nIt is saved here:\n%s'
+                         % (str(ex).split('\n')[0], master))
         return
     lines = ['Rebuilt %d famil%s:' % (len(results), 'y' if len(results) == 1 else 'ies')]
     for s in results:

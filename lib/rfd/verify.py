@@ -655,33 +655,48 @@ def verdict(report, ref, new, rename=None, note=None):
     return report['verify']
 
 
-def summary_lines(summary, max_items=8):
-    """The short, plain-English result for the user. Details stay in RFD_report.txt."""
+def summary_data(summary):
+    """The result as plain data for the result window and the short text: counts and one entry per item,
+    critical differences first, then not-checked items, then review items."""
     res = summary.get('result', 'NOT CHECKED')
-    L = ['%s  (Revit %s -> %s)' % (summary.get('root'), summary.get('source_revit'), summary.get('target_revit')), '',
-         '%s - %s' % (res, WORDING.get(res, '')), '']
+    if res not in WORDING:
+        res = 'NOT CHECKED'
     tc = te = cc = ce = 0
     items = []
+    multi = len(summary.get('families', {})) > 1
     for name, r in summary.get('families', {}).items():
         v = r.get('verify', {})
         tc += v.get('checked', 0); te += v.get('types_expected', 0)
         cc += v.get('connectors_checked', 0); ce += v.get('connectors_expected', 0)
         for i in v.get('issues', []):
-            items.append((0 if i['severity'] == 'FAIL' else 2, '[%s] %s: %s' % (i['severity'], name, i['what']), i['action']))
+            items.append({'severity': i['severity'], 'family': name, 'what': i['what'], 'action': i.get('action') or '',
+                          'order': 0 if i['severity'] == 'FAIL' else 2})
         for m in v.get('not_checked', []):
-            items.append((1, '[NOT CHECKED] %s: %s' % (name, m), ''))
-    L.append('Family types tested: %d of %d' % (tc, te))
-    L.append('Connectors verified: %d of %d' % (cc, ce))
-    nf = len([i for i in items if i[0] == 0]); nw = len([i for i in items if i[0] == 2]); nn = len([i for i in items if i[0] == 1])
-    L.append('Critical differences: %d    Review items: %d    Not checked: %d' % (nf, nw, nn))
+            items.append({'severity': 'NOT CHECKED', 'family': name, 'what': m, 'action': '', 'order': 1})
+    items.sort(key=lambda t: t['order'])
+    return {'name': summary.get('root'), 'source': summary.get('source_revit'), 'target': summary.get('target_revit'),
+            'result': res, 'wording': WORDING[res], 'multi': multi,
+            'types': (tc, te), 'connectors': (cc, ce),
+            'critical': len([i for i in items if i['order'] == 0]), 'review': len([i for i in items if i['order'] == 2]),
+            'not_checked': len([i for i in items if i['order'] == 1]),
+            'items': items, 'never_checked': list(NEVER_CHECKED),
+            'master': summary.get('master'), 'report_path': summary.get('report_path')}
+
+
+def summary_lines(summary, max_items=8):
+    """The short, plain-English result for the user. Details stay in RFD_report.txt."""
+    d = summary_data(summary)
+    L = ['%s  (Revit %s -> %s)' % (d['name'], d['source'], d['target']), '', '%s - %s' % (d['result'], d['wording']), '']
+    L.append('Family types tested: %d of %d' % d['types'])
+    L.append('Connectors verified: %d of %d' % d['connectors'])
+    L.append('Critical differences: %d    Review items: %d    Not checked: %d' % (d['critical'], d['review'], d['not_checked']))
     L.append('')
-    items.sort(key=lambda t: t[0])
-    for _, what, action in items[:max_items]:
-        L.append(what)
-        if action:
-            L.append('   What to do: %s' % action)
-    if len(items) > max_items:
-        L.append('... and %d more (see the full report).' % (len(items) - max_items))
+    for i in d['items'][:max_items]:
+        L.append('[%s] %s: %s' % (i['severity'], i['family'], i['what']))
+        if i['action']:
+            L.append('   What to do: %s' % i['action'])
+    if len(d['items']) > max_items:
+        L.append('... and %d more (see the full report).' % (len(d['items']) - max_items))
     L.append('')
     L.append('Never checked by this version: ' + '; '.join(NEVER_CHECKED) + '.')
     return L

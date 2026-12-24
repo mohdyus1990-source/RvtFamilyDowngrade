@@ -173,6 +173,8 @@ def rebuild_package(app, pkg_dir, out_dir=None, save=True, progress=None):
             if save:
                 path = os.path.join(out_dir if name == root else nested_dir, safe_name(name) + '.rfa')
                 paths[name] = path
+                if progress:
+                    progress('Saving %s' % name)
                 opt = SaveAsOptions()
                 opt.OverwriteExistingFile = False      # out_dir is always new (see below): never replace a file
                 b.doc.SaveAs(path, opt)
@@ -205,12 +207,15 @@ def rebuild_package(app, pkg_dir, out_dir=None, save=True, progress=None):
                         d.Close(False)
                     except Exception:
                         pass
+    if progress:
+        progress('Preparing report')
     results = []
     for name in order:
         results.append(reports.get(name, {}).get('verify', {}).get('result', 'NOT CHECKED'))
     overall = verify.overall(results)
     summary = {'tool': 'RvtFamilyDowngrade', 'result': overall, 'tool_version': VERSION, 'target_revit': app.VersionNumber,
                'source_revit': manifest.get('source_revit'), 'root': root, 'master': master_path,
+               'report_path': os.path.join(out_dir, 'RFD_report.txt') if save else None,
                'built': datetime.datetime.now().isoformat(timespec='seconds'), 'families': reports}
     if save:
         with open(os.path.join(out_dir, 'RFD_report.json'), 'w', encoding='utf-8') as fh:

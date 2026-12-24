@@ -28,6 +28,8 @@
 - Type-switch repair removes plain locks only, and is undone if it does not free every type.
 - Locks on curved faces. Locks on a face that a join or cut removes are made before the join.
 - Constraints to the template's host block are rebuilt on the older template's host block.
+- Result window: verdict banner, counts, top items, and Open rebuilt family / View differences / Save report.
+  Progress window with the stages. The family is opened only when asked. Plain message box if the window cannot load.
 
 ## 0.2.1 - in testing
 
