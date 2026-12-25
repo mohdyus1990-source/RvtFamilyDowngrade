@@ -1,6 +1,11 @@
 # Changelog
 
-## 0.2.2 - Verified Downgrade (branch `v0.2.2`, not released; in-memory tests in Revit 2024 only)
+## 0.2.2 beta - 25 Dec 2026
+
+Beta. The result compares the saved family types only. Flex of single parameters and connection in a project
+are not tested. Tested from Revit 2026.4 to Revit 2024.3 only. Six independent reviews are answered in
+`CODEX_RESPONSE_v022.md`; the review did not sign this off as a "verified" downgrade, which is why it is a beta.
+
 
 - Result is now PASS, WARNING, FAIL or NOT CHECKED. Nothing tested is never PASS.
 - Fourth review: a constraint is bound only to a proven owner. Radius labels need the whole circle; curve ends
