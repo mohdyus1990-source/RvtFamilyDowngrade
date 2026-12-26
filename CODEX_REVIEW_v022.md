@@ -1,118 +1,172 @@
-# RvtFamilyDowngrade 0.2.2 - release candidate, review request
+# RvtFamilyDowngrade 0.2.2 beta - release-readiness report for review
 
-Date: 24 Dec 2026. Branch `v0.2.2`; the head is the commit that carries this file. Baseline: `main` at `85bd1ea`
-(0.2.1). `main` is not changed. Nothing is released.
+Branch `v0.2.2`. Code under review: commit `398d2c5`; the only commit after it adds this report. Baseline: `main` at
+`85bd1ea` (0.2.1, public). Nothing is merged or released.
+Date: 26 Dec 2026.
 
-This replaces the first review request. The history of the four earlier reviews and what was done about each
-is in `CODEX_RESPONSE_v022.md`.
+This replaces the earlier review requests. The six earlier reviews and the response to each are in
+`CODEX_RESPONSE_v022.md`.
 
-## Seventh review: what changed since `a9f96d6`
+## The decision asked for
 
-The sixth review (HOLD) answered my three questions and found: PASS with an unreadable candidate, identity
-mixed with position, a reference-line end taken by number, read-back that accepted a moved axis, a coplanar
-patch or a missing creation record, and a selector that kept the worse of two builds. All are fixed as the
-review states; the table, tests and live figures are in the last section of `CODEX_RESPONSE_v022.md`.
+**May 0.2.2 be released as a beta, with the narrower claim below, once the final test in section 6 passes?**
 
-- An unread curve where a constrained curve was looked for makes the result NOT CHECKED (`_checked_targets`).
-- With an identity match nothing is added by position. Without one, an inferred owner is used only when it is
-  the only one, and is recorded and listed (`_sketch_targets`, `inferred`).
-- Reference-line ends by position (`resolve`); the level by elevation (`_level`); planes by normal and offset,
-  faces by axis location and projection onto the bounded face, and no pass without a creation record
-  (`ref_fits`, `attached`). The read-back runs again after the repair.
-- Both builds are measured and compared before one is closed; relationships first (`build_summary`,
-  `_stand_in_fallback`, `wants_retry`).
+This is a different question from the six earlier reviews. Those asked whether the release may be called a
+"Verified Downgrade". The answer was HOLD each time, and that claim is withdrawn. Nothing in this report asks
+for it.
 
-Totals: `tests/test_verdict.py` 128, `tests/test_repair.py` 45, `tests/test_binding.py` 117, none wrong.
+## 1. The claim the beta makes
 
-Questions for this review:
+As written in `README.md` and `CHANGELOG.md` at this commit:
 
-1. `wants_retry` recognises a measured difference by the wording of the issue. Is a code on each issue needed
-   before release?
-2. A sweep with another path element on a constrained line gets no copy and the result is NOT CHECKED. Should
-   that be WARNING when the saved types all match?
+- Version **0.2.2 beta**.
+- Tested from **Revit 2026.4 to Revit 2024.3 only**. Other versions are "meant for", not tested.
+- After a rebuild the tool compares the new family with the original and reports PASS, WARNING, FAIL or
+  NOT CHECKED.
+- That comparison covers the **saved family types only**.
+- It does **not** flex single parameters, and it does **not** connect pipe, duct or cable in a project.
+- Parametric arrays are rebuilt as fixed copies and reported as FAIL.
+- Users are told to expect WARNING, not PASS, on real manufacturer content.
 
-## What to decide
+The four result wordings are unchanged from the brief.
 
-Is 0.2.2 safe to merge and release as "Verified Downgrade"? The rule from the brief: preserving parametric
-behaviour matters more than making the conversion look successful, and nothing untested may show as passed.
+## 2. What changed since the sixth review (`0b05c6c`)
 
-## What the add-in does
+Three files, no logic:
 
-A Revit family cannot be saved to an older version. The add-in exports a family from the newer Revit to a
-version-neutral package, rebuilds it with the Revit API in the older Revit, then compares the rebuilt family with
-measurements taken from the original and reports PASS, WARNING, FAIL or NOT CHECKED.
+| File | Change |
+|---|---|
+| `README.md` | Rewritten for the beta: tested versions, the four results, what the check proves and does not, limits, roadmap |
+| `CHANGELOG.md` | Heading changed to "0.2.2 beta" with the scope statement; the "Verified Downgrade" title is gone |
+| `lib/rfd/common.py` | `VERSION = '0.2.2-beta'` (printed in reports and written into packages; not compared anywhere) |
 
-## Changes since the third review (`8596f14`)
+`git diff 0b05c6c 398d2c5 --stat`: 3 files, 72 insertions, 31 deletions.
 
-Found by running a fifth family, outside the four manufacturer families, through the real Export and Rebuild
-buttons. It is a private project family and is not in this repository; three of its nested families are generic
-(a stock weld-neck flange with a lookup table, a chain made with a parametric array, and two plain assemblies).
+## 3. Where the six reviews stand
 
-| # | Defect found | Root cause | Fix | Test |
+| Review | Main findings | State at `398d2c5` |
+|---|---|---|
+| 1 | Unreadable data counted as verified; template-host skip hid driver loss; renamed parameter bound to wrong property; loose split allowance and volume floor; repair could delete a driver | Fixed, regressions in `tests/test_verdict.py` and `tests/test_repair.py` |
+| 2 | Rebuilt-side read errors unseen; partial tessellation; schema coverage; retry lost ids; no survivor audit; quoted text rewritten in formulas | Fixed (fingerprint schema 3, `audit`, `_record`, `_drop_autos`) |
+| 3 | Loss before the join dropped from the report; connector fallback reused another formula; formula comparison ignored quoted text; schema-field validation | Fixed (`loss_log`, `size_formula_matches`, `norm_formula`) |
+| 4 | Half a circle could pass; reversed path took the wrong end; array shortcut hid losses; stand-ins on whole lines; ambiguous formula tokens; coincident faces | Fixed (`circle_cover`, `end_index`, `same_array`, `positions` / `moved`, `formula_tokens`, `_strict_face`) |
+| 5 | Circle lock on one half; sweep owner by geometry only; read-back accepted missing or swapped references; guard blind to unbound circles | Fixed (`_checked_targets`, `path_src`, `attached` one to one, circle centre / radius / normal in `positions`) |
+| 6 | PASS with an unreadable candidate; identity mixed with position; reference-line end by number; read-back blind to moved axis, coplanar patch, missing creation record; selector kept the worse build | Fixed (`_sketch_targets` in three unmixed steps, `inferred` record, `_level`, `ref_fits`, `build_summary` / `wants_retry` / `_stand_in_fallback`) |
+
+The sixth review's five proposed checks are in `tests/test_binding.py` and pass. **No review of the sixth-round
+fixes has been done.** That is the main thing this report asks to be reviewed in code.
+
+## 4. Evidence
+
+### Offline
+
+| Command | Checks | Wrong | Exit |
+|---|---|---|---|
+| `python3 tests/test_verdict.py` | 128 | 0 | 0 |
+| `python3 tests/test_repair.py` | 45 | 0 | 0 |
+| `python3 tests/test_binding.py` | 117 | 0 | 0 |
+
+Run again at `398d2c5` on 26 Dec 2026.
+
+### Live, export Revit 2026.4, rebuild Revit 2024.3
+
+Run on 24 Dec 2026 at `0b05c6c` (same code as `398d2c5` apart from the version string). **In memory, through
+the pyRevit agent, nothing saved.**
+
+| Family | Result | Types | Connectors | Why not PASS |
 |---|---|---|---|---|
-| A | Lookup-driven parameters wrong after rebuild (some at their default, two at zero) | Formulas were set in package order. Revit works a formula out when it is set and does not revisit one set earlier | Formulas are set after the formulas they read (`Builder.formulas_in_order`) | `tests/test_repair.py`, three `formulas:` cases; live on the flange |
-| B | Sweep and swept blend did not follow their length parameters | The original locks the ends of the picked path lines to reference planes. The rebuilt sweep has its own path sketch, and those references were not resolved | A curve reference with no owning form is looked up in the rebuilt path sketches and free lines (`_sketch_curves`) | live on the flange: 4 path locks rebuilt, size now matches |
-| C | Radius parameters did not drive round profiles | Radius dimensions were not handled. A profile circle is also stored by Revit as two half arcs | `_radial`: a labelled radius dimension on each half arc, all or nothing | live on the flange: 3 radius labels rebuilt |
-| D | A revolved body came out 0.4 % larger; a chain of sweeps came out wider | The stand-in dimensions for automatic sketch dimensions (second review, design question 1) were also being made on profile curves, and there they moved geometry | Stand-ins are made only on reference-line ends, which is the case they were introduced for (`_is_auto`) | live: both bodies now match |
-| E | A parametric array was reported only as a review item | The array is rebuilt as fixed copies; its count no longer follows the parameter | The exporter records each array's driving parameter. A driven array is FAIL; an unknown one is NOT CHECKED; constraints between array members are counted once with the array | `tests/test_verdict.py`, three array cases; live on the chain |
+| OS2 Controller | WARNING | 3 of 3 | 3 of 3 | 1 lock not rebuilt; nested logo: repair removed 1 lock |
+| OS2 30,60,90A PSU | WARNING | 4 of 4 | 8 of 8 | 1 lock not rebuilt; nested logo: repair removed 1 lock |
+| OS2 MCP | WARNING | 3 of 3 | 3 of 3 | 1 lock not rebuilt; built twice, the build with 17 guarded stand-ins kept |
+| Standard AT12 | WARNING | 1 of 1 | none | 2 locks not rebuilt |
+| private family, 5 parts | FAIL | 1 of 1 each | 2 of 2 on two parts | one part FAIL (driven array); a stock flange NOT CHECKED (4 inferred bindings listed); three parts WARNING |
 
-D matters beyond this family: it withdraws part of an earlier fix because that part was wrong.
+These verdicts have been the same for three rounds of fixes (fourth, fifth and sixth review).
 
-## Evidence
+OS2 MCP, the one family where two builds are compared:
 
-Offline: `tests/test_verdict.py` 122 of 122, `tests/test_repair.py` 33 of 33.
+| Build | Relationships lost or not established | Types refused | Measured differences | Locks removed or not rebuilt | Verdict |
+|---|---|---|---|---|---|
+| without stand-ins | 1 | 0 | 3 (all types 12 to 13 % too large) | 2 | FAIL |
+| with 17 guarded stand-ins | 0 | 0 | 0 | 1 | WARNING, kept |
 
-Live, 24 Dec, export Revit 2026.4 (schema 3), rebuild Revit 2024.3, in memory, nothing saved, this code:
+### The install that will be tested
 
-| Family | Result | Types | Connectors | Note |
-|---|---|---|---|---|
-| OS2 Controller | WARNING | 3 of 3 | 3 of 3 | |
-| OS2 30,60,90A PSU | WARNING | 4 of 4 | 8 of 8 | |
-| OS2 MCP | WARNING | 3 of 3 | 3 of 3 | |
-| Standard AT12 | WARNING | 1 of 1 | none | |
-| Private family, master | WARNING | 1 of 1 | 2 of 2 | was FAIL before A to D |
-| its flange (lookup table, sweep, swept blend, pipe connectors) | WARNING | 1 of 1 | 2 of 2 | was FAIL; first pipe-connector family tested |
-| its chain (parametric array) | FAIL | 1 of 1 | none | geometry now matches; FAIL is the array, by design (E) |
-| its two plain assemblies | WARNING | 1 of 1 each | none | |
+The add-in folder on the test machine was compared file by file (MD5) with `398d2c5`: all 12 library files
+and both button scripts match.
 
-The save path has run once through the Rebuild button, by the owner, on an earlier commit of this branch
-(documents saved, reopened and checked, reports written). The result window appeared. Its three buttons have
-not been clicked.
+## 5. What is not proven
 
-## Limits of this evidence
+Stated so the review does not have to find it.
 
-1. In-memory runs only for the table above. One real save, on an earlier commit.
-2. Five root families. The private one cannot be shared, so D and E are not reproducible from this repository
-   alone. A public fixture with a lookup table, a sweep with a picked path, and an array is needed.
-3. No per-parameter flex test: only the saved types are compared. A family whose types all match can still fail
-   to follow a value typed by hand.
-4. No connection test in a project. Flow direction was read on one pipe family only.
-5. Target Revit 2024.3 only. Source 2026.4 only.
-6. Arrays, model text, locks to a face inside a nested family, and most dimensions inside sketches are not
-   rebuilt. Each is reported; none is silent.
+1. **No save through the buttons with this code.** The last real button run was on an earlier commit. Every
+   live result above is in memory. Not exercised at this commit: the progress window, the save, the reopen
+   and re-check of the saved file, the result window, its three buttons, the no-overwrite folder `(2)`.
+2. **The read-back of constraints (`attached`) does not run on the saved file after reopening.** It runs after
+   the join and again after the repair, in memory. The saved file gets the saved-type comparison only.
+3. **No flex of single drivers**, in source or target.
+4. **No project test**: no pipe, duct or cable connected, no movement checked.
+5. **One version pair.** Revit 2023 as target and 2025 / 2027 as source are untested.
+6. **No shareable fixture.** The binding probes are unit tests with fake geometry. The agent session cannot
+   save a family, so a fixture has to be made by hand.
+7. **Arrays** are not supported. Fixed arrays are a WARNING, driven arrays a FAIL.
+8. **A sweep whose path was picked from a line of a sketch that belongs to no form** cannot be proven. Its
+   constraints are put on the rebuilt path by position, listed, and the result is NOT CHECKED.
+9. **`wants_retry` recognises a measured difference by the wording of the issue** (`GEOMETRY_FAIL`), not by a
+   code on the issue.
+10. **Test set is five packages**, all MEP equipment. No annotation, hosted, or profile-based families.
 
-## Points where review would help most
+## 6. The final test planned before the merge
 
-1. **D.** Stand-in dimensions are now limited to reference-line ends. Is there still a case where they can move
-   geometry? Should they be verified after creation by re-measuring the family?
-2. **C.** Two labelled radius dimensions on the two halves of one circle. Is "all or nothing" enough, or can the
-   halves drift apart under a flex?
-3. **A.** `formula_refs` finds parameter names by longest match outside quotes. A parameter whose name is a
-   number or contains an operator character would be missed.
-4. **E.** A driven array is FAIL even when the family is otherwise exact. Right severity for a nested, decorative
-   part, or should the parent's verdict treat a nested FAIL differently?
-5. **Order of build.** Constraints whose face is removed by a join are made before the join; everything else
-   after. Is there a case where a constraint made before the join binds to the wrong face of two coincident ones?
+To be run on the test machine at `398d2c5`, through the real buttons, on a public manufacturer family
+(OS2 Controller). The result will be added to this file.
 
-## How to check
+| # | Step | Pass condition |
+|---|---|---|
+| 1 | Rebuild Family, pick the package zip | Progress window shows the stages; no error dialog |
+| 2 | Result window | Shows family name, versions, verdict WARNING, counts 3 of 3 types and 3 of 3 connectors |
+| 3 | View differences | Lists the same items as `RFD_report.txt`, with severity and action |
+| 4 | Save report | Writes the chosen file; content equals the report |
+| 5 | Open rebuilt family | Opens the saved master in Revit; a failure to open does not replace the verdict |
+| 6 | Output folder | Master `.rfa`, `Nested\`, `RFD_report.txt`, `RFD_report.json` present |
+| 7 | Rebuild Family again on the same package | New folder `... (2)`; first folder untouched (file times and sizes unchanged) |
+| 8 | Compare the two reports | Same verdict, same counts |
+| 9 | Compare with the in-memory result | Same verdict and counts as the table in section 4 |
 
-- `python3 tests/test_verdict.py`, `python3 tests/test_repair.py` and `python3 tests/test_binding.py`.
-- Read order: `verify.compare` and `verify.verdict`; `constraints.rebuild`, `_direct_sketch`, `_radial`, `audit`,
-  `flex_repair`; `builder.formulas_in_order`, `build_connectors`, `late_planes`; `package.build_family`.
+If any step fails, the release waits and the failure is reported here.
 
-## My own rating
+## 7. Release steps after a pass
 
-Rebuild and check: about 8 of 10. As a release: 7 of 10. Three rounds in a row found a way for a wrong binding
-to pass, each in code written the round before, so I do not claim this round is the last. I would release only
-as "compares saved types; flex and project behaviour not tested", for Revit 2026 to Revit 2024, after: a clean
-review, one real save with the buttons clicked, and a public fixture.
+1. Add the final-test result to this file and to `TEST_REPORT_v022.md`.
+2. Merge `v0.2.2` into `main` (the installer pulls `main`).
+3. Tag `v0.2.2-beta`, GitHub pre-release with the zip and screenshots of the result window.
+4. Public posts use the wording of section 1. None says "verified".
+
+## 8. Questions for this review
+
+1. **Is the claim in section 1 supported by the evidence in section 4, given section 5?** If not, which
+   sentence has to change?
+2. **Sixth-round code, unreviewed:** `_sketch_targets` (identity, descent and position never mixed),
+   `_checked_targets` (unread candidates), `ref_fits` and `attached` (face place, plane, level, creation
+   record), `build_summary` / `wants_retry` / `_stand_in_fallback` (selection). Does any of it still allow a
+   PASS that the saved-type claim would not cover?
+3. **Is the final test in section 6 enough for a beta**, or is one more step required before the merge?
+4. **Should a result that contains an inferred binding be FAIL rather than NOT CHECKED for a beta**, so that
+   a user cannot mistake it for usable?
+5. Is there anything in `README.md` that claims more than is tested?
+
+## 9. How to check
+
+- `git diff 85bd1ea 398d2c5` for everything since the public release; `git diff 0b05c6c 398d2c5` for the beta
+  wording only.
+- `python3 tests/test_verdict.py`, `python3 tests/test_repair.py`, `python3 tests/test_binding.py`.
+- The files: `lib/rfd/verify.py` (comparison and verdict), `lib/rfd/constraints.py` (rebuild, binding,
+  read-back, guard), `lib/rfd/package.py` (build order, selection, save), `lib/rfd/builder.py` (formulas,
+  faces), `lib/rfd/exporter.py`, `lib/rfd/window.py` (result window).
+
+## 10. My own rating
+
+Rebuild and check: 8 of 10. Release as a "verified" downgrade: not ready, and not asked for. Release as a beta
+with the claim in section 1: ready after the final test, because the public 0.2.1 gives no verdict at all and
+this version refuses to call anything a pass that it could not confirm. The risk I see is the other way: a
+user reads WARNING as "fine" and skips the flex and connection checks the README asks for.
